@@ -6,7 +6,6 @@ defaults:
   - base_dataset
 
 # Algorithm-facing defaults (override per dataset)
-save_dir: ???
 frame_skip: 1
 max_frames: 32
 context_length: 4

@@ -4,7 +4,7 @@
 defaults:
   - base_exp
 
-tasks: [training] # tasks to run sequantially, change when your project has multiple stages and you want to run only a subset of them.
+tasks: [training] # tasks to run sequentially, change when your project has multiple stages and you want to run only a subset of them.
 num_nodes: 1 # number of gpu servers used in large scale distributed training
 
 training:
@@ -57,23 +57,6 @@ test:
     num_workers: 16 # number of CPU threads for data preprocessing, for test.
     shuffle: False # whether test data will be shuffled
   inference_mode: True
-
-profiling:
-  enable: False # set true to use a manual torch.profiler window managed by BasePytorchAlgo
-  step_unit: optimizer # optimizer matches true training/global steps under grad accumulation
-  start_after_k_steps: null # if null, falls back to wait + skip_first for backwards compatibility
-  every_k_steps: null # set to reopen short profiler windows periodically
-  max_windows: 1 # number of windows to record; set <= 0 to disable profiling
-  with_stack: True
-  record_shapes: False
-  profile_memory: False
-  export_to_chrome: True # write Chrome-trace-compatible JSON via tensorboard_trace_handler
-  trace_dir: profiles
-  filename_prefix: fit
-  wait: 10000 # backwards-compatible alias for the first profiling window start
-  skip_first: 10 # backwards-compatible alias for additional ignored startup steps
-  warmup: 10 # warmup steps before trace collection
-  active: 4 # number of active traced steps per profiling window
 
 find_unused_parameters: False
 reload_dataloaders_every_n_epochs: 0

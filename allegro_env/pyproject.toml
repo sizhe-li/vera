@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "neural-jacobian-release-allegro"
+version = "0.1.0"
+description = "Simulated Allegro hand and cube environment (Drake), without contact planners"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "drake==1.34.0",
+    "gymnasium==0.29.1",
+    "hydra-core>=1.3",
+    "omegaconf>=2.3",
+    "hya[numpy]>=0.4",
+    "networkx",
+    "matplotlib",
+    "pillow",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = [
+    "crm",
+    "crm.hardware_station",
+    "neural_jacobian_release",
+    "neural_jacobian_release.allegro",
+    "neural_jacobian_release.allegro.env",
+    "neural_jacobian_release.common",
+    "neural_jacobian_release.tests",
+    "quasistatic_simulator",
+    "scenarios",
+    "scenarios.util",
+]
+
+[tool.setuptools.package-data]
+neural_jacobian_release = ["allegro/config/*.yaml", "scenarios/*.yaml"]
+quasistatic_simulator = ["models/*.*", "models/meshes/*"]

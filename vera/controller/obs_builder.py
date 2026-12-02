@@ -1,9 +1,9 @@
 """Build the wire observation from a robot backend's state.
 
-Produces the OLD-vera obs contract the server adapter consumes (NOT roboarena): a width-concat
+Produces the vera obs contract the server adapter consumes (not roboarena's): a width-concat
 ``context_rgb`` over ``view_keys`` plus proprio. Maintains the rolling context window and the
 cold-start rule (the first obs of an episode carries a SINGLE frame — repeated frames collapse the
-planner, Bug B; matches DreamZero's ``test_client_AR`` frame-[0] cold start). See CONTROLLER_SPEC §3.
+planner; matches DreamZero's ``test_client_AR`` frame-[0] cold start).
 """
 from __future__ import annotations
 
@@ -100,8 +100,8 @@ class ObsBuilder:
         if "joint_position" in state:
             obs["q_robot"] = np.asarray(state["joint_position"], dtype=np.float32)
         if "cartesian_position" in state:
-            # eef_pos [x,y,z]: required by the server's grouped adaptive gain (achieved-vs-
-            # desired translation, operator 33207a2). cartesian_position is [xyz, euler].
+            # eef_pos [x,y,z]: required by the server's adaptive translation gain (achieved-vs-
+            # desired translation). cartesian_position is [xyz, euler].
             obs["eef_pos"] = np.asarray(state["cartesian_position"][:3], dtype=np.float32)
         if prompt is not None:
             obs["prompt"] = prompt

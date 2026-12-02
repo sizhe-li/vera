@@ -14,7 +14,6 @@ live server before touching hardware. ``RobotEnvBackend`` (real) wraps DROID ``R
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, runtime_checkable
 
 import numpy as np
@@ -95,10 +94,9 @@ class RobotEnvBackend:
     multiplies by control_dt internally, so we divide first to cancel that factor.
     """
 
-    # XINGJIAN_HOME_LOWER — episode-start home (default since 2026-06-12): the old xingjian/
-    # LESTER_HOME_HIGHER pose lowered exactly 0.05 m in z (same xy + orientation, IK-solved).
-    # Installed as the env's reset_joints so RobotEnv.reset() (open gripper -> blocking
-    # update_joints) lands here instead of the DROID default pose. Keep tools/go_home.py in sync.
+    # Episode-start home pose (IK-solved). Installed as the env's reset_joints so
+    # RobotEnv.reset() (open gripper -> blocking update_joints) lands here instead of the
+    # DROID default pose.
     HOME_JOINTS = np.array([0.3036, -0.3578, 0.2733, -2.5927, 0.1284, 2.2284, 0.0469],
                            dtype=np.float64)
 
@@ -114,12 +112,12 @@ class RobotEnvBackend:
         self._control_dt = float(control_dt)
         self._gripper_action_space = gripper_action_space
         self._camera_reader = camera_reader  # supplies {view_key: uint8 HxWx3}
-        # Online rotation-drift lock (port of droid_ws_runner.py:993, the old stack's
-        # "rot-lock K=3"): polymetis' cartesian_velocity impedance controller slowly drifts the
-        # EEF rotation; dims zeroed in the jacobian solve (jzd 3,4) get NO policy command, so the
-        # drift is unrecoverable open-loop — FK on droidspec_ab2 measured +20° pitch over 19
-        # chunks. Per-step P-control pulls each locked dim back to the episode-start snapshot:
-        # cmd[d] = -gain * drift * control_dt  (gain in rad/s per rad, matching the old CLI).
+        # Online rotation-drift lock, off by default (empty rot_lock_dims): polymetis'
+        # cartesian_velocity impedance controller slowly drifts the EEF rotation; dims zeroed in
+        # the jacobian solve (e.g. 3,4) get NO policy command, so the drift is unrecoverable
+        # open-loop.
+        # Per-step P-control pulls each locked dim back to the episode-start snapshot:
+        # cmd[d] = -gain * drift * control_dt  (gain in rad/s per rad).
         self.rot_lock_dims: List[int] = []
         self.rot_lock_gain: float = 3.0
         self._locked_euler: Optional[np.ndarray] = None
@@ -178,17 +176,17 @@ class RobotEnvBackend:
     # Hard safety limits per control step (applied BEFORE the ÷control_dt conversion).
     # Prevents runaway server output (e.g. stale context → |mean|=477) from reaching the arm.
     # 3 cm/step: with motion_plan_scale=1.0 server-side the policy peaks ≈0.038 m/step, so this
-    # barely clips in normal operation but still catches runaway output (DEPLOY_LOG entry #2/#3).
+    # barely clips in normal operation but still catches runaway output.
     _TRANS_CLAMP_M = 0.03       # ≤ 3 cm per step → 0.45 m/s max
     _ROT_CLAMP_RAD = 0.0524     # ≤ 3° per step
-    # Optional tighter limit on DOWNWARD z only (violent descent dives, 2026-06-11 rerun);
+    # Optional tighter limit on DOWNWARD z only (against fast descents);
     # lateral and upward motion keep the general clamp. None = off; set via max_descent_step.
     max_descent_step: Optional[float] = None
 
     def apply_action(self, action: np.ndarray, action_space: str) -> None:
         droid_action_space = self._ACTION_SPACE_MAP.get(action_space, action_space)
         cmd = np.asarray(action, dtype=np.float32)
-        # CRITICAL safety guard (audit 2026-06-12): a non-finite action (planner collapse,
+        # Safety guard: a non-finite action (planner collapse,
         # IDM divide-by-zero, msgpack/network glitch) sails THROUGH np.clip (clip does not
         # filter NaN/Inf) and through DROID's norm-check (NaN>1 is False), reaching the
         # impedance controller as an undefined command — a fault or a wild jerk. The

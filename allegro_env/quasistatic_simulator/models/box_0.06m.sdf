@@ -1,0 +1,132 @@
+<?xml version="1.0"?>
+<sdf version="1.7">
+
+  <!-- Note:
+       This file defines the model for a box with two degrees of freedom
+       (DOFs): a) one DOF for the horizontal motion along the y axis and
+       b) one DOF for the vertical motion along the z axis.
+       To this end, this model defines a small "ghost body" between
+       the box and the world so that we can attach two prismatic joints for
+       these two DOFs. The ghost body has negligible mass.
+  -->
+  <!-- world->ghost_body_y->ghost_body_z_sphere-->
+  <model name="simple_cuboid0.06m">
+    <!-- The model for a solid box of uniform density. -->
+    <link name="box">
+      <inertial>
+        <mass>0.2</mass>
+        <inertia>
+          <ixx>1.2e-4</ixx>
+          <ixy>0</ixy>
+          <ixz>0</ixz>
+          <iyy>1.2e-4</iyy>
+          <iyz>0</iyz>
+          <izz>1.2e-4</izz>
+        </inertia>
+      </inertial>
+
+      <visual name="box_visual">
+        <geometry>
+          <!-- <box>
+            <size>0.059 0.059 0.059</size>
+          </box> -->
+          <mesh>
+            <uri>package://quasistatic_simulator/meshes/textured_cube.obj</uri>
+          </mesh>
+        </geometry>
+        <material>
+          <diffuse>1.0 0. 0. 1.0</diffuse>
+        </material>
+      </visual>
+
+      <collision name="collision">
+        <geometry>
+          <box>
+            <size>0.059 0.059 0.059</size>
+          </box>
+        </geometry>
+        <drake:proximity_properties>
+          <drake:point_contact_stiffness>1e10</drake:point_contact_stiffness>
+          <!-- Both mu_dynamic and mu_static are used in Continuous system.
+            Only mu_dynamic is used in Discrete system.
+          -->
+          <drake:mu_dynamic>1.0</drake:mu_dynamic>
+          <drake:mu_static>1.0</drake:mu_static>
+        </drake:proximity_properties>
+      </collision>
+
+      <collision name="minus_x_lower_left_corner">
+        <pose> -0.03 -0.03 -0.03 0 0 0</pose>
+        <geometry>
+          <sphere>
+            <radius>1e-7</radius>
+          </sphere>
+        </geometry>
+      </collision>
+
+      <collision name="minus_x_lower_right_corner">
+        <pose> -0.03 0.03 -0.03 0 0 0 </pose>
+        <geometry>
+          <sphere>
+            <radius>1e-7</radius>
+          </sphere>
+        </geometry>
+      </collision>
+
+      <collision name="plus_x_lower_left_corner">
+        <pose> 0.03 -0.03 -0.03 0 0 0</pose>
+        <geometry>
+          <sphere>
+            <radius>1e-7</radius>
+          </sphere>
+        </geometry>
+      </collision>
+
+      <collision name="plus_x_lower_right_corner">
+        <pose> 0.03 0.03 -0.03 0 0 0 </pose>
+        <geometry>
+          <sphere>
+            <radius>1e-7</radius>
+          </sphere>
+        </geometry>
+      </collision>
+
+      <collision name="minus_x_upper_left_corner">
+        <pose> -0.03 -0.03 0.03 0 0 0</pose>
+        <geometry>
+          <sphere>
+            <radius>1e-7</radius>
+          </sphere>
+        </geometry>
+      </collision>
+
+      <collision name="minus_x_upper_right_corner">
+        <pose> -0.03 0.03 0.03 0 0 0 </pose>
+        <geometry>
+          <sphere>
+            <radius>1e-7</radius>
+          </sphere>
+        </geometry>
+      </collision>
+
+      <collision name="plus_x_upper_left_corner">
+        <pose> 0.03 -0.03 0.03 0 0 0</pose>
+        <geometry>
+          <sphere>
+            <radius>1e-7</radius>
+          </sphere>
+        </geometry>
+      </collision>
+
+      <collision name="plus_x_upper_right_corner">
+        <pose> 0.03 0.03 0.03 0 0 0 </pose>
+        <geometry>
+          <sphere>
+            <radius>1e-7</radius>
+          </sphere>
+        </geometry>
+      </collision>
+
+    </link>
+  </model>
+</sdf>

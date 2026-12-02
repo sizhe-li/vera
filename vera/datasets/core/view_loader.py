@@ -2,16 +2,15 @@
 
 This is the single place that touches raw pixels. It loads EVERY view separately (never tiled),
 resizing/center-cropping each to a common ``(H, per_view_w)``. Downstream ``layout.apply_layout``
-then either stacks (separate) or concatenates (tiled). Keeping load and layout separate is what makes
-the two stages provably consistent.
+then either stacks (separate) or concatenates (tiled). Keeping load and layout separate means the
+two stages see the same pixels for each view.
 
-Phase 0 ships:
-  * ``uniform_resize_center_crop`` — the pure geometry op (port of the helper shared by
-    okto ``loaders/rgb_loader`` and flow-planner ``datasets/utils/img_utils``), unit-testable.
+Contents:
+  * ``uniform_resize_center_crop`` — the pure geometry op (resize to cover, then center crop).
   * ``ViewLoader`` — the abstract contract.
-  * ``DroidViewLoader`` — DROID skeleton; the decord/packed-NPZ decode body is ported in Phase 3 from
-    ``third_party/flow-planner/datasets/droid_flow.py::_load_video_concat`` (per-view decord reads) and
-    ``project/okto/datasets/action/loaders/rgb_loader.py`` (separate-view stack + packed reads).
+  * ``PackedViewLoader`` — packed-NPZ episodes (JPEG RGB, quantized flow, trajectory arrays).
+  * ``DroidViewLoader`` — video episodes read per view with decord (DROID and the other
+    CSV-listed video sources).
 """
 
 from __future__ import annotations
@@ -28,12 +27,10 @@ def uniform_resize_center_crop(
 ) -> torch.Tensor:
     """Resize ``[T, C, H, W]`` to cover ``(height, width)`` then center-crop to exactly that size.
 
-    Pure geometry; no I/O. BYTE-FOR-BYTE port of flow-planner
-    ``datasets/utils/img_utils.py::uniform_resize_center_crop`` so per-view pixels match
-    the video model's training distribution: ``scale = max(H/h, W/w)``, integer new size by
-    ``rounding`` (``ceil``/``round``/``floor``), then ``F.interpolate(mode="bilinear",
-    align_corners=False)`` (NO antialias — matching flow-planner) and a center crop. The
-    early-out for an already-correct size also mirrors flow-planner (returns unchanged).
+    Pure geometry; no I/O. The video model was trained on frames resized this way:
+    ``scale = max(H/h, W/w)``, integer new size by ``rounding`` (``ceil``/``round``/``floor``),
+    then ``F.interpolate(mode="bilinear", align_corners=False)`` (no antialias) and a center
+    crop. Frames that already have the target size are returned unchanged.
     """
     import math
 
@@ -84,17 +81,13 @@ class ViewLoader(abc.ABC):
 
 
 class PackedViewLoader(ViewLoader):
-    """Per-view loader for okto's packed-NPZ format (JPEG RGB + qint8 flow).
+    """Per-view loader for the packed-NPZ format (JPEG RGB + qint8 flow).
 
-    Ports the decode + resize policy from okto so per-view pixels/flow match:
-      * ``load_rgb``  <- okto ``rgb_loader.load_rgb_frames_from_packed_npz`` + the
-        ``EpisodeAssembler`` resize (``center_crop_square=False`` -> plain bilinear
-        ``interpolate`` to the cfg ``image_size``, NOT center-crop).
-      * ``load_flow`` <- okto ``optical_flow_loader._load_packed_optical_flow_impl``
-        (qint8 decode -> ``(2,H,W)``), the ``eye_in_hand`` bottom-N-px mask applied
-        in NATIVE resolution, then ``geometry_utils.resize_flow`` to the cfg size.
-      * ``load_trajectory`` <- okto ``action_loader._load_packed_dataset`` (low-dim
-        arrays for the SE3-finite-diff action derivation).
+      * ``load_rgb``: JPEG decode, then a plain bilinear ``interpolate`` to the cfg
+        size (no center crop).
+      * ``load_flow``: qint8 decode -> ``(2,H,W)``, the ``eye_in_hand`` bottom-N-px mask
+        applied at the native resolution, then ``transforms.resize_flow`` to the cfg size.
+      * ``load_trajectory``: low-dim arrays for the action derivation.
 
     Both RGB and flow are returned in canonical (cfg) view order, one ``[T, C, H, W]``
     tensor per view, so ``layout.apply_layout`` stacks them into ``[T, V, C, H, W]``
@@ -156,7 +149,7 @@ class PackedViewLoader(ViewLoader):
                 arr = decode_packed_rgb_frame(npz, int(t), view)  # (H, W, 3) uint8
                 frames.append(torch.from_numpy(arr).permute(2, 0, 1))  # (3, H, W)
             rgb = torch.stack(frames, dim=0).float().div_(255.0)  # (T, 3, H0, W0)
-            # okto EpisodeAssembler: center_crop_square=False -> plain bilinear resize.
+            # Plain bilinear resize to the target size (no center crop).
             if rgb.shape[-2:] != (self.height, self.per_view_w):
                 rgb = torch.nn.functional.interpolate(
                     rgb,
@@ -168,7 +161,7 @@ class PackedViewLoader(ViewLoader):
         return out
 
     def load_flow(self, episode, frame_indices: np.ndarray):  # noqa: D401
-        from vera.utils import geometry_utils
+        from vera.utils.transforms import resize_flow
         from vera.datasets.core.packed import decode_packed_flow_frame, open_packed_npz
 
         packed = self._packed_summary(episode)
@@ -195,18 +188,18 @@ class PackedViewLoader(ViewLoader):
             flow = torch.from_numpy(flow_np).float()
             if flow.shape[-1] == 2:  # (T, H, W, 2) -> (T, 2, H, W)
                 flow = flow.permute(0, 3, 1, 2)
-            # eye_in_hand mask: zero bottom-N rows in NATIVE resolution (okto order).
+            # eye_in_hand mask: zero the bottom N rows at native resolution, before resizing.
             if (
                 self.eye_in_hand_mask_bottom_px is not None
                 and "eye_in_hand" in view
             ):
                 flow[:, :, -int(self.eye_in_hand_mask_bottom_px) :, :] = 0
             if flow.shape[-2:] != (self.height, self.per_view_w):
-                flow = geometry_utils.resize_flow(flow, self.height, self.per_view_w)
+                flow = resize_flow(flow, self.height, self.per_view_w)
             flow = flow.contiguous()
             ref = flow if ref is None else ref
             flows_raw.append(flow)
-        # Replace missing views with zeros matching a valid view (okto OpticalFlowLoader).
+        # Replace missing views with zeros matching a valid view.
         if ref is None:
             return None
         for f in flows_raw:
@@ -216,8 +209,7 @@ class PackedViewLoader(ViewLoader):
     def load_trajectory(self, episode, key: str, row_indices: np.ndarray | None = None):
         """Load a low-dim trajectory array (e.g. ``low_dim/robot0_eef_pos``).
 
-        Ported from okto ``action_loader._load_packed_dataset``; used by the action
-        ``du`` derivation in ``UnifiedDataset.__getitem__``.
+        Used by the action ``du`` derivation in ``UnifiedDataset.__getitem__``.
         """
         from vera.datasets.core.packed import load_packed_array
 
@@ -225,24 +217,22 @@ class PackedViewLoader(ViewLoader):
 
 
 class DroidViewLoader(ViewLoader):
-    """DROID per-view loader (ext1/ext2/wrist).
+    """Per-view video loader (DROID ext1/ext2/wrist by default).
 
-    Phase 0 = contract + view ordering. Phase 3 ports the body from
-    ``flow-planner/datasets/droid_flow.py::_load_video_concat`` (decord per-view reads, normalize,
-    ``uniform_resize_center_crop``) and ``okto/.../rgb_loader.py`` (packed-NPZ path).
+    Reads each view's video with decord, scales to [0, 1] and applies
+    ``uniform_resize_center_crop``. It returns no flow.
     """
 
     CANONICAL_VIEWS: Sequence[str] = ("ext1", "ext2", "wrist")
 
     def effective_num_frames(self, episode) -> int:
-        """Min decord frame count across the episode's views (flow-planner
-        ``_load_video_concat``'s ``min_n_frames``).
+        """Min decord frame count across the episode's views.
 
-        flow-planner samples frame indices from the SHORTEST view so no view reads
-        out of bounds; the CSV ``n_frames`` is the anchor view only and can exceed a
-        shorter sibling view. The dataset (``_getitem_video``) calls this to size the
-        sampling window so the sampled indices match flow-planner byte-for-byte. Pure
-        metadata read (len(VideoReader)), no pixel decode. Cached per-episode."""
+        Frame indices are sampled from the shortest view so no view reads out of
+        bounds; the CSV ``n_frames`` is the anchor view only and can exceed a shorter
+        sibling view. The dataset (``_getitem_video``) calls this to size the sampling
+        window. Pure metadata read (len(VideoReader)), no pixel decode. Cached
+        per-episode."""
         import decord
 
         cached = episode.paths.get("_min_view_frames") if isinstance(episode.paths, dict) else None
@@ -262,8 +252,7 @@ class DroidViewLoader(ViewLoader):
     def load_rgb(self, episode, frame_indices: np.ndarray) -> List[torch.Tensor]:  # noqa: D401
         """Decode the sampled frames for each view → ``[T, 3, H, per_view_w]`` in [0,1].
 
-        Mirrors flow-planner droid_flow._load_video_concat: per-view decord read of the
-        given frame indices, uint8→float[0,1], then ``uniform_resize_center_crop`` to the
+        Per-view decord read of the given frame indices, uint8→float[0,1], then ``uniform_resize_center_crop`` to the
         per-view target size. Views are returned in canonical order; ``layout`` tiles/stacks.
         """
         import decord

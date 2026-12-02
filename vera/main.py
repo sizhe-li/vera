@@ -9,12 +9,10 @@ Borrowed the wandb code from David Charatan and wandb.ai.
 """
 
 import os
-import socket
-import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
+from typing import Optional
 
 import hydra
 from omegaconf import DictConfig, OmegaConf
@@ -25,41 +23,57 @@ from .utils.ckpt_utils import (
     download_checkpoint,
     download_pretrained,
     download_vae_checkpoints,
-    generate_unexisting_run_id,
     has_checkpoint,
     is_existing_run,
     is_hf_path,
-    is_run_id,
     parse_load,
     wandb_to_local_path,
 )
-from .utils.cluster_utils import submit_slurm_job
 from .utils.distributed_utils import is_rank_zero
 from .utils.hydra_utils import unwrap_shortcuts
+from .utils.paths import getenv
 from .utils.print_utils import cyan
-from .utils.slurm_requeue import install_slurm_requeue_handler
 
 
-def wandb_net_probe(tag):
-    try:
-        socket.create_connection(("api.wandb.ai", 443), timeout=3)
-        print(f"[NET OK] {tag}", flush=True)
-        return True
-    except Exception as e:
-        print(f"[NET FAIL] {tag}: {repr(e)}", flush=True)
-        return False
+# The entity in configurations/config.yaml, which each user replaces with their own.
+PLACEHOLDER_WANDB_ENTITY = "your-wandb-entity"
 
 
-def _bootstrap_debug_enabled(cfg: DictConfig) -> bool:
-    if bool(cfg.get("debug", False)):
-        return True
-    env_flag = os.environ.get("OKTO_VERBOSE_BOOTSTRAP", "").strip().lower()
-    return env_flag in {"1", "true", "yes", "on"}
+def _check_wandb_entity(cfg: DictConfig) -> None:
+    """Stop early when a run logs online or loads from W&B but no entity of the user's own is set.
+
+    Offline, dryrun and disabled runs that load no W&B checkpoint do not need an entity.
+    """
+    entity = cfg.wandb.get("entity", None)
+    if entity and entity != PLACEHOLDER_WANDB_ENTITY:
+        return
+    load = cfg.get("load", None)
+    needs_wandb = (
+        cfg.wandb.mode == "online"
+        or cfg.get("resume", None)
+        or cfg.get("requeue", None)
+        or (load and parse_load(load)[0])
+    )
+    if needs_wandb:
+        raise ValueError(
+            "must specify wandb entity in 'configurations/config.yaml' or with command line"
+            " argument 'wandb.entity=[entity]' \n An entity is your wandb user name or group"
+            " name. This is used for logging. If you don't have an wandb account, please signup at https://wandb.ai/"
+            " or run with 'wandb.mode=offline' or 'wandb.mode=disabled'."
+        )
 
 
-def _bootstrap_debug_print(cfg: DictConfig, message: str) -> None:
-    if _bootstrap_debug_enabled(cfg):
-        print(message, flush=True)
+def _wandb_logger_kwargs(wandb_cfg: DictConfig) -> dict:
+    """Logger arguments from the wandb config; offline runs log no model artifacts."""
+    offline = wandb_cfg.mode != "online"
+    kwargs = {
+        k: v
+        for k, v in OmegaConf.to_container(wandb_cfg, resolve=True).items()
+        if k != "mode"
+    }
+    kwargs["offline"] = offline
+    kwargs["log_model"] = False if offline else kwargs.get("log_model", "all")
+    return kwargs
 
 
 def _is_writable_directory(path: Path) -> bool:
@@ -100,7 +114,7 @@ def _ensure_writable_wandb_dirs(output_dir: Path) -> list[str]:
 
     # Only touch TMPDIR when user explicitly opts in, or when an existing TMPDIR
     # is invalid. Use node-local tmp fallback to avoid shared-fs issues.
-    force_tmp = (os.environ.get("OKTO_FORCE_TMPDIR_FOR_WANDB") or "").strip().lower() in (
+    force_tmp = (getenv("VERA_FORCE_TMPDIR_FOR_WANDB") or "").strip().lower() in (
         "1",
         "true",
         "yes",
@@ -109,7 +123,7 @@ def _ensure_writable_wandb_dirs(output_dir: Path) -> list[str]:
     tmpdir_existing = os.environ.get("TMPDIR", "").strip()
     tmp_job = os.environ.get("SLURM_JOB_ID", "local")
     tmp_user = os.environ.get("USER", "user")
-    tmp_fallback = Path(tempfile.gettempdir()) / tmp_user / f"okto_tmp_{tmp_job}"
+    tmp_fallback = Path(tempfile.gettempdir()) / tmp_user / f"vera_tmp_{tmp_job}"
 
     should_set_tmp = force_tmp or (
         len(tmpdir_existing) > 0
@@ -122,7 +136,7 @@ def _ensure_writable_wandb_dirs(output_dir: Path) -> list[str]:
             )
         else:
             warnings.append(
-                f"OKTO_FORCE_TMPDIR_FOR_WANDB is enabled; using TMPDIR={tmp_fallback}."
+                f"VERA_FORCE_TMPDIR_FOR_WANDB is enabled; using TMPDIR={tmp_fallback}."
             )
         tmp_fallback.mkdir(parents=True, exist_ok=True)
         os.environ["TMPDIR"] = str(tmp_fallback)
@@ -141,18 +155,39 @@ def _ensure_writable_wandb_dirs(output_dir: Path) -> list[str]:
     return warnings
 
 
-def run_local(cfg: DictConfig):
+def _checkpoint_path(
+    cfg: DictConfig, resume: Optional[str], downloaded_checkpoint: Optional[Path] = None
+):
+    """The checkpoint to load: a W&B run's download, a Hugging Face file or a local path."""
+    load = cfg.get("load", None)
+    checkpoint_path = None
+    load_id = None
+    if resume:
+        load_id = resume
+    elif load:
+        load_id = parse_load(load)[0]
+        if load_id is None:
+            checkpoint_path = load
+
+    if load_id:
+        run_path = f"{cfg.wandb.entity}/{cfg.wandb.project}/{load_id}"
+        checkpoint_path = downloaded_checkpoint or wandb_to_local_path(run_path)
+    elif load and is_hf_path(load):
+        checkpoint_path = download_pretrained(load)
+    return checkpoint_path
+
+
+def run_local(cfg: DictConfig, downloaded_checkpoint: Optional[Path] = None):
     # delay some imports in case they are not needed in non-local envs for submission
-    from .experiments import build_experiment
+    from .training.experiments import build_experiment
     from .utils.wandb_utils import (
-        OfflineWandbLogger,
         SpaceEfficientWandbLogger,
         get_wandb_run_name,
         get_wandb_tags,
     )
 
     # ------------------------------------------------------------------
-    # PyTorch multiprocessing robustness (SLURM / shared memory)
+    # PyTorch multiprocessing robustness (shared memory)
     # ------------------------------------------------------------------
     # DataLoader uses shared-memory tensor passing between worker -> main.
     # On some nodes (small /dev/shm or many workers), allocation can fail with
@@ -167,7 +202,7 @@ def run_local(cfg: DictConfig):
         # checkpoints can contain OmegaConf configs. Allowlist them so resume works.
         torch.serialization.add_safe_globals([ListConfig, DictConfig])
 
-        sharing = (os.environ.get("OKTO_TORCH_SHARING_STRATEGY") or "").strip().lower()
+        sharing = (getenv("VERA_TORCH_SHARING_STRATEGY") or "").strip().lower()
         if sharing in ("", "default", "file_descriptor", "fd"):
             # Keep PyTorch default (can still hit shm limits)
             pass
@@ -175,7 +210,7 @@ def run_local(cfg: DictConfig):
             torch.multiprocessing.set_sharing_strategy("file_system")
         elif is_rank_zero():
             print(
-                f"[PyTorch] Unknown OKTO_TORCH_SHARING_STRATEGY='{sharing}', using default.",
+                f"[PyTorch] Unknown VERA_TORCH_SHARING_STRATEGY='{sharing}', using default.",
                 flush=True,
             )
     except Exception:
@@ -184,7 +219,7 @@ def run_local(cfg: DictConfig):
 
     # Drop any stale service token inherited from the submitting shell — if an
     # earlier wandb process died without clean teardown, WANDB_SERVICE leaks into
-    # the shell and every sbatch from it, causing wandb.init to dial a dead port.
+    # the shell and every job started from it, causing wandb.init to dial a dead port.
     os.environ.pop("WANDB_SERVICE", None)
     os.environ["WANDB__SERVICE_WAIT"] = "300"
     # WANDB_DIR can be set in the environment to redirect wandb run/artifact dirs.
@@ -209,12 +244,6 @@ def run_local(cfg: DictConfig):
         _tmp_link.symlink_to(output_dir, target_is_directory=True)
         os.replace(_tmp_link, output_dir.parents[1] / "latest-run")
 
-    wandb_dir_warnings = _ensure_writable_wandb_dirs(output_dir)
-    if is_rank_zero() and len(wandb_dir_warnings) > 0:
-        print("[WANDB] Runtime directory overrides:", flush=True)
-        for warning in wandb_dir_warnings:
-            print(f"  - {warning}", flush=True)
-
     requeue = cfg.get("requeue", None)
     requeue_path = (
         f"{cfg.wandb.entity}/{cfg.wandb.project}/{requeue}" if requeue else None
@@ -234,50 +263,15 @@ def run_local(cfg: DictConfig):
             else None
         )
 
-        if "_on_compute_node" in cfg and cfg.cluster.is_compute_node_offline:
-            logger_cls = OfflineWandbLogger
-        else:
-            logger_cls = SpaceEfficientWandbLogger
-
-        # --- WANDB robustness logic ---
-        restart_count = int(os.environ.get("SLURM_RESTART_COUNT", "0"))
-        net_ok = wandb_net_probe("before wandb init") if is_rank_zero() else True
-
-        # Only disable when network is unavailable. Requeued runs log checkpoints too.
-        disable_artifacts = not net_ok
-
-        offline = cfg.wandb.mode != "online"
-        wandb_kwargs = {
-            k: v
-            for k, v in OmegaConf.to_container(cfg.wandb, resolve=True).items()
-            if k != "mode"
-        }
+        wandb_kwargs = _wandb_logger_kwargs(cfg.wandb)
         # Tags: auto-generate from flags, then merge with any wandb.tags from config.
         wandb_kwargs["tags"] = get_wandb_tags(cfg, cfg_choice) + (
             wandb_kwargs.get("tags") or []
         )
 
-        if disable_artifacts:
-            print(
-                "[WANDB] Disabling artifact logging (net_ok=False). "
-                f"restart_count={restart_count}",
-                flush=True,
-            )
-            wandb_kwargs["log_model"] = False
-
-        # offline = cfg.wandb.mode != "online"
-        # wandb_kwargs = {
-        #     k: v
-        #     for k, v in OmegaConf.to_container(cfg.wandb, resolve=True).items()
-        #     if k != "mode"
-        # }
-
-        logger = logger_cls(
+        logger = SpaceEfficientWandbLogger(
             name=name,
             save_dir=str(output_dir),
-            offline=offline,
-            # log_model="all" if not offline else False,
-            log_model=wandb_kwargs.pop("log_model", ("all" if not offline else False)),
             config=OmegaConf.to_container(cfg),
             id=resume or requeue,
             **wandb_kwargs,
@@ -290,101 +284,19 @@ def run_local(cfg: DictConfig):
     if requeue_has_checkpoint:
         if is_rank_zero():
             print(cyan(f"Resuming from requeued run: {requeue}"))
-            download_checkpoint(
+            downloaded_checkpoint = download_checkpoint(
                 f"{cfg.wandb.entity}/{cfg.wandb.project}/{requeue}",
                 _DOWNLOADED_ROOT,
                 "latest",
             )
         resume = requeue
 
-    load = cfg.get("load", None)
-    checkpoint_path = None
-    load_id = None
-    if resume:
-        load_id = resume
-    elif load:
-        load_id = parse_load(load)[0]
-        if load_id is None:
-            checkpoint_path = load
-
-    if load_id:
-        run_path = f"{cfg.wandb.entity}/{cfg.wandb.project}/{load_id}"
-        checkpoint_path = wandb_to_local_path(run_path)
-    elif load and is_hf_path(load):
-        checkpoint_path = download_pretrained(load)
+    checkpoint_path = _checkpoint_path(cfg, resume, downloaded_checkpoint)
 
     # launch experiment
     experiment = build_experiment(cfg, logger, checkpoint_path)
     for task in cfg.experiment.tasks:
         experiment.exec_task(task)
-
-
-def run_slurm(cfg: DictConfig):
-    python_args = (
-        " ".join(
-            [
-                (
-                    f"'+requeue={generate_unexisting_run_id(cfg.wandb.entity, cfg.wandb.project)}'"
-                    if (arg.startswith("+requeue") and not is_run_id(arg.split("=")[1]))
-                    else f"'{arg}'"
-                )
-                for arg in sys.argv[1:]
-            ]
-        )
-        + " +_on_compute_node=True"
-    )
-
-    project_root = Path.cwd()
-    while not (project_root / ".git").exists():
-        project_root = project_root.parent
-        if project_root == Path("/"):
-            raise Exception("Could not find repo directory!")
-
-    slurm_log_dir = submit_slurm_job(
-        cfg,
-        python_args,
-        project_root,
-    )
-
-    if (
-        "cluster" in cfg
-        and cfg.cluster.is_compute_node_offline
-        and cfg.wandb.mode == "online"
-    ):
-        print(
-            "Job submitted to a compute node without internet. This requires manual syncing on login node."
-        )
-        osh_command_dir = project_root / ".wandb_osh_command_dir"
-
-        osh_proc = None
-        # if click.confirm("Do you want us to run the sync loop for you?", default=True):
-        osh_proc = subprocess.Popen(["wandb-osh", "--command-dir", osh_command_dir])
-        print(f"Running wandb-osh in background... PID: {osh_proc.pid}")
-        print(f"To kill the sync process, run 'kill {osh_proc.pid}' in the terminal.")
-        print(
-            "You can manually start a sync loop later by running the following:",
-            cyan(f"wandb-osh --command-dir {osh_command_dir}"),
-        )
-
-    print(
-        "Once the job gets allocated and starts running, we will print a command below "
-        "for you to trace the errors and outputs: (Ctrl + C to exit without waiting)"
-    )
-    msg = f"tail -f {slurm_log_dir}/* \n"
-    try:
-        while not list(slurm_log_dir.glob("*.out")) and not list(
-            slurm_log_dir.glob("*.err")
-        ):
-            time.sleep(1)
-        print(cyan("To trace the outputs and errors, run the following command:"), msg)
-    except KeyboardInterrupt:
-        print("Keyboard interrupt detected. Exiting...")
-        print(
-            cyan(
-                "To trace the outputs and errors, manually wait for the job to start and run the following command:"
-            ),
-            msg,
-        )
 
 
 @hydra.main(
@@ -393,47 +305,15 @@ def run_slurm(cfg: DictConfig):
     config_name="config",
 )
 def run(cfg: DictConfig):
-    _bootstrap_debug_print(cfg, ">>> entered run()")
-
-    install_slurm_requeue_handler(cfg)
-
-    _bootstrap_debug_print(cfg, ">>> after install_slurm_requeue_handler")
-
-    restart_count = int(os.environ.get("SLURM_RESTART_COUNT", "0"))
-    if restart_count > 0:
-        print(f"[REQUEUE] SLURM_RESTART_COUNT={restart_count}", flush=True)
-
-    if "_on_compute_node" in cfg and cfg.cluster.is_compute_node_offline:
-        _bootstrap_debug_print(cfg, ">>> compute node offline check")
-
-        with open_dict(cfg):
-            if cfg.cluster.is_compute_node_offline and cfg.wandb.mode == "online":
-                cfg.wandb.mode = "offline"
-
-    _bootstrap_debug_print(cfg, ">>> before name check")
-
-    # name is optional: if not set, auto-generate from experiment/dataset/algorithm/backbone/resolution/supervision (used for wandb and SLURM job name).
+    # name is optional: if not set, auto-generate from experiment/dataset/algorithm/backbone/resolution/supervision (used for wandb).
     if not cfg.get("name"):
         from .utils.wandb_utils import get_wandb_run_name
         hydra_cfg = hydra.core.hydra_config.HydraConfig.get()
         cfg_choice = OmegaConf.to_container(hydra_cfg.runtime.choices)
         with open_dict(cfg):
-            if cfg_choice.get("experiment"):
-                cfg.experiment._name = cfg_choice["experiment"]
-            if cfg_choice.get("dataset"):
-                cfg.dataset._name = cfg_choice["dataset"]
-            if cfg_choice.get("algorithm"):
-                cfg.algorithm._name = cfg_choice["algorithm"]
             cfg.name = get_wandb_run_name(cfg, cfg_choice)
 
-    _bootstrap_debug_print(cfg, ">>> before wandb.project set")
-
-    if not cfg.wandb.get("entity", None):
-        raise ValueError(
-            "must specify wandb entity in 'configurations/config.yaml' or with command line"
-            " argument 'wandb.entity=[entity]' \n An entity is your wandb user name or group"
-            " name. This is used for logging. If you don't have an wandb account, please signup at https://wandb.ai/"
-        )
+    _check_wandb_entity(cfg)
 
     if cfg.wandb.project is None:
         cfg.wandb.project = str(Path(__file__).parent.name)
@@ -445,9 +325,7 @@ def run(cfg: DictConfig):
         for warning in wandb_dir_warnings:
             print(f"  - {warning}", flush=True)
 
-    _bootstrap_debug_print(cfg, ">>> before download logic")
-
-    # If resuming or loading a wandb ckpt and not on a compute node, download the checkpoint.
+    # If resuming or loading a wandb ckpt, download the checkpoint.
     resume = cfg.get("resume", None)
     load = cfg.get("load", None)
     load_id = None
@@ -459,6 +337,7 @@ def run(cfg: DictConfig):
         )
 
     option = None
+    downloaded_checkpoint = None
     if resume:
         load_id = resume
         option = "latest"
@@ -467,38 +346,24 @@ def run(cfg: DictConfig):
         option = "best" if option is None else option
 
     if "skip_download" not in cfg:
-        if load_id and "_on_compute_node" not in cfg:
+        if load_id:
             run_path = f"{cfg.wandb.entity}/{cfg.wandb.project}/{load_id}"
             # When resuming, always re-download so we get the actual latest checkpoint
             # (otherwise a cached model.ckpt from an earlier run can be reused and
             # global_step will be wrong, e.g. starting at 5k instead of 115k).
             force_redownload = resume
-            download_checkpoint(
+            downloaded_checkpoint = download_checkpoint(
                 run_path,
                 _DOWNLOADED_ROOT,
                 option=option,
                 force_redownload=force_redownload,
             )
-        if "_on_compute_node" not in cfg and is_rank_zero():
+        if is_rank_zero():
             download_vae_checkpoints(cfg)
-        if load and is_hf_path(load) and "_on_compute_node" not in cfg:
+        if load and is_hf_path(load):
             download_pretrained(load)
 
-    _bootstrap_debug_print(cfg, ">>> before slurm/local branch")
-
-    if "cluster" in cfg and "_on_compute_node" not in cfg:
-
-        print(
-            cyan(
-                "Slurm detected, submitting to compute node instead of running locally..."
-            )
-        )
-
-        _bootstrap_debug_print(cfg, ">>> calling run_slurm()")
-        run_slurm(cfg)
-    else:
-        _bootstrap_debug_print(cfg, ">>> calling run_local()")
-        run_local(cfg)
+    run_local(cfg, downloaded_checkpoint)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,32 @@
+<sdf version='1.6'>
+  <model name='ground'>
+
+  <link name="ground">
+  <pose> 0 0 0 0 0 0</pose>
+  <visual name='visual'>
+    <pose frame=''> 0 0 0 1.57 0 0 </pose>
+    <geometry>
+      <mesh>
+        <uri>package://quasistatic_simulator/meshes/ground_box.obj</uri>
+      </mesh>
+    </geometry>
+  </visual>
+
+  <collision name='collision'>
+    <pose> 0 0 0 0 0 0 </pose>
+    <geometry>
+      <box>
+       <size>10 10 1</size>
+      </box>
+    </geometry>
+    <drake:proximity_properties>
+      <drake:rigid_hydroelastic/>
+      <drake:mu_dynamic>0.5</drake:mu_dynamic>
+      <drake:mu_static>0.5</drake:mu_static>
+      <drake:hunt_crossley_dissipation>10</drake:hunt_crossley_dissipation>
+    </drake:proximity_properties>
+  </collision>
+  </link>
+
+  </model>
+</sdf>

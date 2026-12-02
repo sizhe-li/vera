@@ -6,14 +6,27 @@ Hardware-free (replay backend) bring-up:
         --videos /path/v1.mp4 /path/v2.mp4 /path/v3.mp4 \
         --prompt "pick up the object" --max-steps 20
 
-Real FR3 (on nora): --backend robot (wires droid.robot_env.RobotEnv + your camera reader).
+Real FR3 (on the robot workstation): --backend robot wires droid.robot_env.RobotEnv and a camera
+reader, given as --camera-reader module:function (default: vera.controller.droid_camera_reader,
+with your camera serials set in it).
 """
 from __future__ import annotations
 
 import argparse
+import importlib
 import logging
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+
+DEFAULT_CAMERA_READER = "vera.controller.droid_camera_reader:camera_reader"
+
+
+def load_camera_reader(spec: str):
+    """Import the ``module:function`` named by ``spec``."""
+    module_name, sep, attr = spec.partition(":")
+    if not sep or not module_name or not attr:
+        raise ValueError(f"--camera-reader must be module:function, got {spec!r}")
+    return getattr(importlib.import_module(module_name), attr)
 
 
 def main():
@@ -24,6 +37,8 @@ def main():
     ap.add_argument("--backend", choices=["replay", "robot", "mimicgen-sim"], default="replay")
     ap.add_argument("--videos", nargs="+", default=None, help="replay: one mp4 per view")
     ap.add_argument("--dataset", default=None, help="mimicgen-sim: robosuite hdf5 (env config)")
+    ap.add_argument("--camera-reader", default=DEFAULT_CAMERA_READER,
+                    help="robot: module:function mapping a RobotEnv observation to {view_key: RGB uint8}")
     ap.add_argument("--prompt", default=None)
     ap.add_argument("--max-steps", type=int, default=20)
     ap.add_argument("--action-horizon", type=int, default=10)
@@ -50,7 +65,7 @@ def main():
                                      context_frames=args.context_frames, max_steps=400)
     else:
         from vera.controller.robot_iface import RobotEnvBackend
-        backend = RobotEnvBackend(view_keys)
+        backend = RobotEnvBackend(view_keys, camera_reader=load_camera_reader(args.camera_reader))
 
     ctrl = VeraController(
         client, backend,

@@ -3,34 +3,37 @@
 The transport (``WebsocketPolicyServer``) speaks the ``BasePolicy`` ABC: ``infer(obs)->dict``
 and ``reset(reset_info)``. The real two-stage policy (``MotionPolicy``: WAN planner -> jacobian
 IDM) speaks ``predict_action_chunk(PolicyObservation, context_rgb, ...)->PolicyOutput``. This
-adapter is the thin, algorithm-free translation layer between them. It owns NO model logic —
-only obs/format translation + the deploy-time state hygiene that the old DreamZero rollouts
-got wrong (see SERVER_BUG_ANALYSIS.md):
+adapter translates between them and keeps the per-episode state:
 
   * obs translation     wire dict  -> (context_rgb [T,H,W,3] float[0,1], PolicyObservation)
   * action translation  PolicyOutput.action (B,H,D) -> {"action": (H,D)} the controller plays
-  * cold-start (opt-b)  first infer after reset does NOT pre-repeat the single seed frame into
-                        a full context (repeated frames -> frozen/static attractor); it passes
-                        the short context through and lets the policy pad at call time.
-  * AR-cache reset      ``reset()`` is the single source of truth — it clears the context queue,
-                        controller, dream index AND any AR KV-cache inside the planner. The
-                        adapter never reaches into model internals; it just calls reset().
-  * session auto-reset  a changed ``session_id`` auto-triggers reset (Bug C: a client that forgot
-                        to reset would otherwise plan on the previous episode's stale history).
+  * cold start          the first infer after reset does NOT pre-repeat the single seed frame into
+                        a full context (repeated frames lead the planner to a frozen, static
+                        prediction); it passes the short context through and the policy pads it.
+  * reset               ``reset()`` resets the policy (context queue, controller, dream index and
+                        any cache inside the planner) and seeds the samplers when the reset
+                        message carries a ``sampler_seed``.
+  * session auto-reset  a changed ``session_id`` triggers a reset, so a client that forgot to
+                        reset does not plan on the previous episode's history.
   * observability       per-infer latency + action |mean| (collapse canary: a healthy chunk has
-                        absmean well above ~1e-3; the frozen-collapse bug drove it to ~3e-4).
+                        absmean well above ~1e-3; chunks of a frozen plan were around 3e-4).
 
-Obs naming follows the OLD vera contract (width-concat ``rgb``/``context_rgb`` + ``view_keys``/
-``view_widths`` + proprio ``q_robot``/``eef_pos``/...), NOT roboarena — but the buggy behaviors
-above are fixed here rather than inherited. See SERVER_PROTOCOL_SPEC.md §4/§5/§6.
+Three options change the guidance or the actions, all off by default (docs/ACTION_PATH.md):
+flow compensation and an adaptive translation gain, switched on by the request fields
+``flow_comp`` and ``adaptive_gains``, and the static-context annealer (``static_context_anneal``).
+
+Obs naming follows the vera contract (width-concat ``rgb``/``context_rgb`` + ``view_keys``/
+``view_widths`` + proprio ``q_robot``/``eef_pos``/...), not the roboarena one.
 """
 from __future__ import annotations
 
 import logging
+import random
 import time
 from typing import Any, Dict, Optional
 
 import numpy as np
+import torch
 
 from vera.policy.base_policy import PolicyObservation, PolicyOutput
 from vera.server.protocol.base_policy import BasePolicy
@@ -38,12 +41,18 @@ from vera.server.protocol.server_config import VeraServerConfig
 
 logger = logging.getLogger("vera.adapter")
 
-# action |mean| below this for a full chunk is the frozen-collapse signature (Bug B).
+# action |mean| below this for a full chunk is the frozen-collapse signature.
 _COLLAPSE_ABSMEAN = 1e-3
+
+# Static-context annealer (off by default): while the mean absolute frame difference over the
+# last _STATIC_CONTEXT_FRAMES context frames is below _STATIC_CONTEXT_THRESH (0-255 scale), the
+# WAN planner samples with hist_guidance=0, and its own value is restored once the context moves.
+_STATIC_CONTEXT_FRAMES = 8
+_STATIC_CONTEXT_THRESH = 1.0
 
 
 # --------------------------------------------------------------------------- #
-# obs translation (vendored clean — no dependency on the old policy_server)    #
+# obs translation                                                              #
 # --------------------------------------------------------------------------- #
 def _numpy_or_none(value: Any) -> Optional[np.ndarray]:
     return None if value is None else np.asarray(value)
@@ -111,6 +120,7 @@ class VeraPolicyAdapter(BasePolicy):
         config: VeraServerConfig,
         *,
         default_execute_horizon: Optional[int] = None,
+        static_context_anneal: bool = False,
     ) -> None:
         if not hasattr(policy, "predict_action_chunk"):
             raise TypeError(
@@ -125,32 +135,39 @@ class VeraPolicyAdapter(BasePolicy):
         self._session_id: Optional[Any] = None
         self._first_infer_since_reset: bool = True
         self._infer_count: int = 0
+        self._sampler_seed: Optional[int] = None  # seed from the last reset, if the client sent one
         self._last_prompt: Optional[str] = None   # last per-request prompt applied to the WAN
         # Holds the PREVIOUS chunk's vis frames so the next infer can re-render them against the
         # now-executed observations (retro-render) — that is what makes the "current/executed" panel
         # evolve frame-by-frame alongside the dream instead of showing one frozen plan-time obs.
         self._pending_chunk_vis: Optional[dict] = None
-        # ── grouped adaptive gains (achieved-vs-desired, port of the validated
-        # mimicgen rule). OFF by default; enable via configure adaptive_gains=true.
-        # Needs the client to send eef_pos (+optional eef_quat, gripper_width)
-        # with each infer. Gains clamp to [0.5, 3.0], EMA alpha 0.3.
+        # Adaptive translation gain, off by default (request field adaptive_gains=true). Each
+        # infer compares the end-effector displacement since the previous chunk (from the eef_pos
+        # the client sends) with that chunk's commanded translation and moves the gain toward
+        # commanded / realized (EMA weight 0.15, clamped to [0.5, 2.2]). The gain scales the
+        # translation of every outgoing chunk and persists across episodes; only the translation
+        # entry is used.
         self._adaptive_enabled: bool = False
         self._adaptive_gains = {"translation": 1.0, "rotation": 1.0}
         self._adaptive_prev: Optional[dict] = None   # {pose..., commanded per-group}
-        # v2 feedforward flow-saturation compensation (stateless, no windup):
-        # expected |trans| = k_lin * mean dream-flow px (k_lin from the measured
-        # small-flow linear regime); boost the solved translation up to x2.5 when
-        # it under-delivers. Toggle: flow_comp=true; k: flow_comp_klin.
+        # Flow compensation, off by default (request field flow_comp=true; k_lin set by
+        # flow_comp_klin). Expected chunk translation = k_lin * mean planned-flow magnitude in
+        # pixels; when the solved translation is smaller, the chunk's translation is scaled up
+        # to the expected value, by at most 2.5x. k_lin = 0.005 came from the range of small
+        # flows where measured translation grew linearly with flow.
         self._flow_comp_enabled: bool = False
         self._flow_comp_klin: float = 0.005
-        # Optional live viewer. When set (a vis_server.VisHub), each infer renders the policy_vis
+        self._static_context_anneal: bool = bool(static_context_anneal)
+        self._planner_hist_guidance: Optional[float] = None   # restored when the context moves
+        self._static_annealed: bool = False
+        # Optional live viewer. When set (a vera.server.vis.VisHub), each infer renders the policy_vis
         # and pushes it + flow/track/action stats to the MJPEG dashboard. Set externally so the
         # reload path can re-attach it after a model swap.
         self.vis_hub: Any = None
 
     # -- BasePolicy.infer ---------------------------------------------------- #
     def infer(self, obs: Dict[str, Any]) -> Dict[str, Any]:
-        # (1) session auto-reset — a new episode/session clears stale history (Bug C guard).
+        # (1) session auto-reset — a new episode/session clears stale history.
         if self.config.needs_session_id:
             sid = obs.get("session_id")
             if sid is not None and sid != self._session_id:
@@ -159,7 +176,7 @@ class VeraPolicyAdapter(BasePolicy):
                 # needs_session_id is advertised but the client isn't sending one. The
                 # explicit reset RPC is still the primary per-episode contract; warn once
                 # so that a client which ALSO never resets doesn't silently leak gripper /
-                # dream / adaptive state across episodes (N1).
+                # dream / adaptive state across episodes.
                 logger.warning(
                     "[session] needs_session_id=True but infer has no 'session_id'; "
                     "relying on the explicit reset RPC for per-episode state. If the "
@@ -195,9 +212,12 @@ class VeraPolicyAdapter(BasePolicy):
             self._flow_comp_enabled = bool(obs.get("flow_comp"))
             if obs.get("flow_comp_klin") is not None:
                 self._flow_comp_klin = float(obs.get("flow_comp_klin"))
+            # both stay on for later episodes and clients, so later handshakes report them
+            self.config.flow_comp = self._flow_comp_klin if self._flow_comp_enabled else None
             logger.info("[flow-comp] enabled=%s k_lin=%.4f", self._flow_comp_enabled, self._flow_comp_klin)
         if obs.get("adaptive_gains") is not None:
             self._adaptive_enabled = bool(obs.get("adaptive_gains"))
+            self.config.adaptive_gains = self._adaptive_enabled
             logger.info("[adaptive] enabled=%s gains=%s", self._adaptive_enabled, self._adaptive_gains)
 
         guidance = {k: obs.get(k) for k in ("lang_guidance", "hist_guidance") if obs.get(k) is not None}
@@ -205,9 +225,17 @@ class VeraPolicyAdapter(BasePolicy):
             try:
                 self._policy.configure_runtime(**{k: float(v) for k, v in guidance.items()})
                 self._last_guidance = guidance
+                # the guidance stays on the server, so later handshakes report it
+                for key, value in guidance.items():
+                    if getattr(self.config, key, None) is not None:
+                        setattr(self.config, key, float(value))
                 logger.info("[guidance] applied: %s", guidance)
             except Exception:
                 logger.exception("[guidance] configure_runtime failed (continuing)")
+
+        # (2d) static-context annealer (see _STATIC_CONTEXT_*); a per-request hist_guidance wins.
+        if self._static_context_anneal and "hist_guidance" not in guidance:
+            self._anneal_hist_guidance(context_rgb)
 
         # (3) cold-start (option-b): on the first infer of an episode we pass the short context
         #     through as-is. We do NOT pre-repeat a single seed frame to fill the context window
@@ -231,7 +259,7 @@ class VeraPolicyAdapter(BasePolicy):
             action = action[0]
         chunk_len = int(action.shape[0]) if action.ndim >= 1 else 0
 
-        # ── v2 feedforward: compensate flow-magnitude saturation (stateless) ──
+        # ── flow compensation (see __init__) ──
         if self._flow_comp_enabled and chunk_len > 0:
             try:
                 df = (out.info or {}).get("desired_flow")
@@ -241,10 +269,10 @@ class VeraPolicyAdapter(BasePolicy):
                     solved_t = float(np.linalg.norm(action[:, :3].sum(axis=0)))
                     expected_t = self._flow_comp_klin * flow_px
                     if solved_t > 1e-4 and expected_t > solved_t:
-                        boost = float(np.clip(expected_t / solved_t, 1.0, 2.5))
-                        action = action.copy(); action[:, :3] *= boost
-                        logger.info("[flow-comp] flow=%.2fpx solved=%.4f expected=%.4f boost=%.2f",
-                                    flow_px, solved_t, expected_t, boost)
+                        scale = float(np.clip(expected_t / solved_t, 1.0, 2.5))
+                        action = action.copy(); action[:, :3] *= scale
+                        logger.info("[flow-comp] flow=%.2fpx solved=%.4f expected=%.4f scale=%.2f",
+                                    flow_px, solved_t, expected_t, scale)
             except Exception:
                 logger.exception("[flow-comp] failed (continuing)")
 
@@ -254,22 +282,21 @@ class VeraPolicyAdapter(BasePolicy):
             try:
                 eef_pos = obs.get("eef_pos")
                 prev = self._adaptive_prev
-                # ANTI-WINDUP (DEPLOY_LOG #7): when the client's rails (chunk budget /
-                # per-step clamp) clipped the last chunk, achieved-vs-commanded is
-                # measuring the RAILS, not the plant — updating would integrate the
-                # gain into the cap forever. Client sends rails_bound per infer.
+                # Skip the update when the client reports (rails_bound) that its chunk budget
+                # or per-step clamp cut the last chunk: realized motion then reflects those
+                # limits, and updating would push the gain up to its clamp.
                 rails_bound = bool(obs.get("rails_bound") or False)
                 if eef_pos is not None and prev is not None and prev.get("eef_pos") is not None and not rails_bound:
                     realized_t = float(np.linalg.norm(
                         np.asarray(eef_pos, dtype=np.float32).reshape(-1)[:3]
                         - np.asarray(prev["eef_pos"], dtype=np.float32).reshape(-1)[:3]))
-                    # option (b): client may report the post-clip command it ACTUALLY
-                    # played — the honest denominator when rails partially bind.
+                    # executed_trans, when sent, is the translation the client played after
+                    # its own clipping.
                     cmd_t = float(obs.get("executed_trans") or prev.get("cmd_translation") or 0.0)
                     if cmd_t > 5e-3:                       # stationary chunks teach nothing
                         ratio = realized_t / cmd_t
                         g = self._adaptive_gains["translation"]
-                        # cap 2.2 = the offline-measured saturation ratio; alpha 0.15
+                        # 2.2 is the saturation ratio measured offline
                         target = float(np.clip(g / max(ratio, 1e-3), 0.5, 2.2))
                         self._adaptive_gains["translation"] = float(
                             np.clip(0.85 * g + 0.15 * target, 0.5, 2.2))
@@ -311,6 +338,7 @@ class VeraPolicyAdapter(BasePolicy):
         info: Dict[str, Any] = {
             "infer_s": infer_s, "action_absmean": absmean, "chunk_len": chunk_len,
             "cold_start": cold_start, "context_len": int(ctx_len), "session_id": self._session_id,
+            "sampler_seed": self._sampler_seed,
         }
         for k, v in (out.info or {}).items():
             if isinstance(v, (int, float, bool, str)) or v is None:
@@ -325,6 +353,24 @@ class VeraPolicyAdapter(BasePolicy):
             self._push_vis(context_rgb, action, infer_s, out.info or {}, retro_vis=retro_vis)
             self._store_pending_chunk_vis(pobs, out, exec_n=chunk_len)
         return {"action": action, "info": info}
+
+    def _anneal_hist_guidance(self, context_rgb: np.ndarray) -> None:
+        if self._planner_hist_guidance is None:
+            planner = getattr(self._policy, "motion_planner", None)
+            value = getattr(getattr(planner, "_model", planner), "hist_guidance", None)
+            if value is None:                    # planner without history guidance (e.g. DFoT)
+                return
+            self._planner_hist_guidance = float(value)
+        tail = context_rgb[..., -_STATIC_CONTEXT_FRAMES:, :, :, :]
+        motion = float(np.abs(np.diff(tail, axis=-4)).mean()) * 255.0
+        is_static = motion < _STATIC_CONTEXT_THRESH
+        if is_static == self._static_annealed:
+            return
+        hist_guidance = 0.0 if is_static else self._planner_hist_guidance
+        self._policy.configure_runtime(hist_guidance=hist_guidance)
+        self._static_annealed = is_static
+        logger.info("[static-context] context motion %.2f -> hist_guidance=%.2f",
+                    motion, hist_guidance)
 
     def observe(self, msg: Dict[str, Any]) -> Dict[str, Any]:
         """Executed-frame report (no inference): the client posts its current rolling
@@ -409,8 +455,7 @@ class VeraPolicyAdapter(BasePolicy):
         """Re-render the PREVIOUS chunk's dream frames with ``current_obs_rgb`` set to the frames the
         robot ACTUALLY executed (the tail of this call's context_rgb). The plan-time vis only has one
         real observation, so its "current" panel is frozen; this pairs each dream frame with the real
-        frame that followed it. Returns a (T,H,W,3) float[0,1] vis stack, or None on the first chunk.
-        Ported from the old MotionPolicyServer._make_retro_chunk_policy_vis."""
+        frame that followed it. Returns a (T,H,W,3) float[0,1] vis stack, or None on the first chunk."""
         pending = self._pending_chunk_vis
         if pending is None:
             return None
@@ -432,7 +477,7 @@ class VeraPolicyAdapter(BasePolicy):
         # never ran. The executed obs are the last exec_n frames of this call's context, so the plan
         # obs (dream[0]) sits at context index (ctx_len-1-exec_n). Pair dream[i] -> context[that+i].
         # Lookahead frames (i>exec_n, or index past the buffer) get NO real frame -> they keep the
-        # static plan-obs fallback, which is honest (there is no executed reality to show for them).
+        # static plan-obs fallback (no executed frame exists for them).
         exec_n = int(pending.get("exec_n") or 0)
         if exec_n <= 0 or exec_n > ctx_len - 1:
             # Unknown / unusable exec count -> fall back to end-alignment over the shared tail.
@@ -480,8 +525,8 @@ class VeraPolicyAdapter(BasePolicy):
 
     # -- BasePolicy.reset ---------------------------------------------------- #
     def reset(self, reset_info: Dict[str, Any]) -> None:
-        # Single source of truth for ALL episode state: context queue, controller, dream index,
-        # AND any AR KV-cache living inside the planner. The adapter never pokes model internals.
+        # The policy's reset clears ALL of its episode state: context queue, controller, dream
+        # index, AND any cache living inside the planner.
         self._policy.reset()
         self._first_infer_since_reset = True
         self._pending_chunk_vis = None   # don't retro-render a new episode against the old chunk
@@ -494,12 +539,19 @@ class VeraPolicyAdapter(BasePolicy):
         # reset(reason="episode_end") purely to flush artifacts, but we keep the last
         # episode's viewer timeline ALIVE so the operator can study it after a kill.
         # The next run's reset(reason="new_episode") — or a session_change — wipes it
-        # fresh at the START of the next run. (Previously cleared on EVERY reset incl.
-        # episode_end, so the dashboard went blank the instant the run was killed.)
-        # Stale-frame guard from past episodes still holds: new_episode/session_change clear.
+        # fresh at the START of the next run, so frames of past episodes never mix in.
         if self.vis_hub is not None and reason != "episode_end":
             try:
                 self.vis_hub.clear_history()
             except Exception:
                 logger.exception("[reset] vis_hub.clear_history failed (continuing)")
-        logger.info("[reset] session=%s reason=%s", sid, reason)
+        # The planners draw their sampling noise from the global generators; seeding them here
+        # makes an episode's samples depend only on this seed (up to nondeterministic GPU kernels).
+        seed = (reset_info or {}).get("sampler_seed")
+        if seed is not None:
+            seed = int(seed)
+            random.seed(seed)
+            np.random.seed(seed % 2**32)
+            torch.manual_seed(seed)  # also seeds every CUDA device
+        self._sampler_seed = seed
+        logger.info("[reset] session=%s reason=%s sampler_seed=%s", sid, reason, seed)

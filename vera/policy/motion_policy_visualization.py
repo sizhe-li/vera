@@ -177,12 +177,6 @@ class MotionPolicyVisualizationMixin:
         return "[" + ", ".join(f"{float(v):+.3f}" for v in arr[:count]) + "]"
 
     @staticmethod
-    def _format_scalar(value: Any) -> str | None:
-        if value is None:
-            return None
-        return f"{float(value):+.3f}"
-
-    @staticmethod
     def _format_bool_flag(value: Any) -> str | None:
         if value is None:
             return None
@@ -283,8 +277,8 @@ class MotionPolicyVisualizationMixin:
         ``jacobian_5d`` has shape ``[1, cmd, s, h, w]`` where ``w`` is the
         full stitched multi-view width. ``visualize_jacobian``'s colormap
         pipeline does per-image min/max normalization on the full width,
-        so one view's outlier pixels can crush every other view to black
-        (the "pitch black jacobian" bug). Splitting along the width axis
+        so one view's outlier pixels can crush every other view to black.
+        Splitting along the width axis
         into per-view tiles and calling ``visualize_jacobian`` independently
         on each gives each view its own min/max range, matching training-
         time behavior in ``image_jacobian.py`` which loops over views.
@@ -361,109 +355,6 @@ class MotionPolicyVisualizationMixin:
         del action
         return frame
 
-    def _make_policy_vis(
-        self,
-        obs: PolicyObservation,
-        policy_outputs: Dict[str, Tensor],
-        *,
-        action_debug: dict[str, Any] | None = None,
-        gripper_debug: dict[str, Any] | None = None,
-    ) -> np.ndarray:
-        assert obs.rgb_vis is not None, "rgb_vis required for policy visualization"
-        vis_h, vis_w = self.image_size_motion_planner
-        # Render at the valid (un-padded) multiview width so square views are not stretched across the
-        # model's padded canvas (e.g. two 128x128 mimicgen views shown at 256 wide, not the 576 omni
-        # canvas). The dream is already pad-cropped upstream; match it here for the obs/dream panels.
-        if obs.view_widths is not None and len(obs.view_widths) >= 1:
-            _valid_w = int(sum(int(w) for w in obs.view_widths))
-            if 0 < _valid_w <= int(vis_w):
-                vis_w = _valid_w
-        jac_h, jac_w = self._concat_dynamics_size(self._obs_view_count(obs))
-        jacobian = rearrange(
-            policy_outputs["jacobian"],
-            "b (h w s) c -> b c s h w",
-            h=jac_h,
-            w=jac_w,
-        )
-        jacobian = self.denormalize_dynamics_jacobian(jacobian)
-
-        vis_batch = []
-        for batch_idx in range(obs.rgb_vis.shape[0]):
-            curr_track = policy_outputs["curr_track"][batch_idx]
-            trgt_track = policy_outputs["trgt_track"][batch_idx]
-
-            vis_policy_output = media.resize_image(
-                (obs.rgb_vis[batch_idx].copy() * 255).clip(0, 255).astype(np.uint8),
-                shape=(vis_h, vis_w),
-            )
-            vis_policy_output = self._annotate_control_views(obs, vis_policy_output)
-            action_final = self._select_debug_batch_value(
-                None if action_debug is None else action_debug.get("action_final"),
-                batch_idx,
-            )
-            vis_policy_output = self._draw_action_on_frame(
-                vis_policy_output,
-                None if action_final is None else np.asarray(action_final),
-            )
-
-            vis_policy_output = visualize_tracks.draw_curr_trgt_tracks(
-                obs=vis_policy_output,
-                curr_track=curr_track,
-                trgt_track=trgt_track,
-                curr_visible=torch.ones_like(curr_track[..., 0]),
-                point_radius=1,
-                point_color=(0, 0, 0),
-                arrow_color=(0, 255, 0),
-                arrow_thickness=1,
-                sparsity=self.cfg.vis_track_sparsity,
-            )
-
-            vis_jacobian = rearrange(
-                self._visualize_jacobian_per_view(
-                    jacobian[batch_idx : batch_idx + 1],
-                    obs,
-                ),
-                "c h w -> h w c",
-            )
-
-            target_h = vis_policy_output.shape[0]
-            if vis_jacobian.shape[0] != target_h:
-                target_w = max(
-                    1,
-                    int(round(vis_jacobian.shape[1] * target_h / vis_jacobian.shape[0])),
-                )
-                vis_jacobian = media.resize_image(vis_jacobian, shape=(target_h, target_w))
-
-            vis = np.concatenate([vis_policy_output, vis_jacobian], axis=1)
-            context_strip = self._make_context_strip(
-                obs,
-                policy_outputs.get("context_rgb"),
-                target_width=vis.shape[1],
-                max_height=max(40, vis_h // 4),
-            )
-            header = self._make_policy_vis_header(
-                obs,
-                panel_titles=["current + tracks", "jacobian"],
-                step_index=getattr(obs, "step_index", None),
-                width=vis.shape[1],
-            )
-            footer = self._render_text_panel(
-                vis.shape[1],
-                self._make_action_hud_lines(
-                    batch_idx=batch_idx,
-                    action_debug=action_debug,
-                    gripper_debug=gripper_debug,
-                ),
-                background=(14, 14, 14),
-            )
-            stacked_panels = [
-                panel for panel in (header, vis, footer) if panel is not None  # filmstrip removed
-            ]
-            vis = np.concatenate(stacked_panels, axis=0)
-            vis_batch.append(vis.astype(np.float32) / 255.0)
-
-        return np.stack(vis_batch, axis=0)
-
     def _make_policy_vis_joint(
         self,
         obs: PolicyObservation,
@@ -475,10 +366,10 @@ class MotionPolicyVisualizationMixin:
         gripper_debug: dict[str, Any] | None = None,
     ) -> np.ndarray:
         assert obs.rgb_vis is not None, "rgb_vis required for policy visualization"
-        vis_h, vis_w = self._concat_dynamics_size(self._obs_view_count(obs))  # tracks live in dynamics-model pixel space (e.g. 252), NOT the planner canvas (vis-only fix)
+        vis_h, vis_w = self._concat_dynamics_size(self._obs_view_count(obs))  # tracks live in dynamics-model pixel space (e.g. 252), NOT the planner canvas
         # Render at the valid (un-padded) multiview width so square views are not stretched across the
-        # model's padded canvas (e.g. two 128x128 mimicgen views shown at 256 wide, not the 576 omni
-        # canvas). The dream is already pad-cropped upstream; match it here for the obs/dream panels.
+        # model's padded canvas (e.g. two 128x128 mimicgen views shown at 256 wide, not the 576-wide
+        # cross-embodiment canvas). The dream is already pad-cropped upstream; match it here for the obs/dream panels.
         if obs.view_widths is not None and len(obs.view_widths) >= 1:
             _valid_w = int(sum(int(w) for w in obs.view_widths))
             if 0 < _valid_w <= int(vis_w):

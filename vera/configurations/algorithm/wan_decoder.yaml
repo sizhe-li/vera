@@ -1,0 +1,38 @@
+# WAN flow decoder training algorithm config.
+#
+# Consumed by vera.training.tasks.wan.wan_decoder.WanDecoder, which trains the decoder of
+# the Wan2.1 VAE to output optical flow (out_channels: 2) from the video latents. The
+# flow_decoder.ckpt of mimicgen-wan-1.3b is such a decoder. The dataset must yield
+# `optical_flow` next to `videos` (load_optical_flow: true).
+
+defaults:
+  - base_pytorch_algo
+  - _self_
+
+name: wan_decoder
+
+lr: ${experiment.training.lr}
+betas: [0.9, 0.95]
+weight_decay: 5e-2
+lr_scheduler:
+  name: constant_with_warmup
+  num_warmup_steps: 1000
+
+# Encode the videos with the frozen VAE encoder during training (false), or read
+# precomputed `video_latents` from the batch (true).
+load_video_latent: false
+
+# Train only the output head for the first steps, then the whole decoder; the
+# decoder layers other than the head use lr * non_head_lr_scale.
+train_head_only_steps: 0
+non_head_lr_scale: 1.0
+
+logging:
+  fps: 4
+
+vae:
+  ckpt_path: ${oc.env:VERA_WAN_CKPT_ROOT,./vera-ckpts/Wan2.1-T2V-1.3B}/Wan2.1_VAE.pth
+  z_dim: 16
+  out_channels: 2
+  mean: [-0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508, 0.4134, -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921]
+  std: [2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743, 3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160]

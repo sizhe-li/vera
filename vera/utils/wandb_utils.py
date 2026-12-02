@@ -5,9 +5,7 @@ By its MIT license, you must keep the above sentence in `README.md`
 and the `LICENSE` file to credit the author.
 """
 
-import os
 import re
-import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import (
@@ -16,7 +14,6 @@ from typing import (
     Dict,
     List,
     Literal,
-    Mapping,
     Optional,
     Tuple,
     Union,
@@ -32,9 +29,7 @@ from lightning.pytorch.loggers.wandb import (
 )
 from lightning.pytorch.utilities.rank_zero import rank_zero_only
 from tqdm import tqdm
-from typing_extensions import override
 from wandb.apis.public.runs import Run
-from wandb_osh.hooks import TriggerWandbSyncHook
 
 from vera.utils.print_utils import cyan
 
@@ -133,7 +128,7 @@ def get_wandb_run_name(cfg: "DictConfig", choices: Optional[Dict[str, Any]] = No
         if dset_str.startswith(prefix):
             dset_str = dset_str[len(prefix) :]
             break
-    for suffix in ("_engaging", "_base", "_noise", "_srg1", "_full"):
+    for suffix in ("_base", "_noise", "_full"):
         if dset_str.endswith(suffix):
             dset_str = dset_str[: -len(suffix)]
             break
@@ -146,7 +141,7 @@ def get_wandb_run_name(cfg: "DictConfig", choices: Optional[Dict[str, Any]] = No
     model_name = _cfg_select(cfg, "algorithm.model.name", None)
 
     if backbone is not None:
-        # Backbone-based (e.g. dfot_motion_policy_joint + u_net3d_lester/S)
+        # Backbone-based (e.g. dfot_motion_policy_joint + u_net3d/S)
         network_size = _cfg_select(cfg, "algorithm.backbone.network_size", None)
         size_label = ""
         if network_size is not None:
@@ -358,64 +353,6 @@ class SpaceEfficientWandbLogger(WandbLogger):
             artifact.ttl = timedelta(days=self.expiration_days)
             artifact.save()
         self._last_artifacts = artifacts
-
-
-class OfflineWandbLogger(SpaceEfficientWandbLogger):
-    """
-    Wraps WandbLogger to trigger offline sync hook occasionally.
-    This is useful when running on slurm clusters, many of which
-    only has internet on login nodes, not compute nodes.
-    """
-
-    def __init__(
-        self,
-        name: Optional[str] = None,
-        save_dir: _PATH = ".",
-        version: Optional[str] = None,
-        offline: bool = False,
-        dir: Optional[_PATH] = None,
-        id: Optional[str] = None,
-        anonymous: Optional[bool] = None,
-        project: Optional[str] = None,
-        log_model: Union[Literal["all"], bool] = False,
-        experiment: Union["Run", "RunDisabled", None] = None,
-        prefix: str = "",
-        checkpoint_name: Optional[str] = None,
-        **kwargs: Any,
-    ) -> None:
-        super().__init__(
-            name=name,
-            save_dir=save_dir,
-            version=version,
-            offline=False,
-            dir=dir,
-            id=id,
-            anonymous=anonymous,
-            project=project,
-            log_model=log_model,
-            experiment=experiment,
-            prefix=prefix,
-            checkpoint_name=checkpoint_name,
-            **kwargs,
-        )
-        self._offline = offline
-        communication_dir = Path(".wandb_osh_command_dir")
-        communication_dir.mkdir(parents=True, exist_ok=True)
-        self.trigger_sync = TriggerWandbSyncHook(communication_dir)
-        self.last_sync_time = 0.0
-        self.min_sync_interval = 60
-        self.wandb_dir = os.path.join(self._save_dir, "wandb/latest-run")
-
-    @override
-    @rank_zero_only
-    def log_metrics(
-        self, metrics: Mapping[str, float], step: Optional[int] = None
-    ) -> None:
-        out = super().log_metrics(metrics, step)
-        if time.time() - self.last_sync_time > self.min_sync_interval:
-            self.trigger_sync(self.wandb_dir)
-            self.last_sync_time = time.time()
-        return out
 
 
 def cleanup_project(

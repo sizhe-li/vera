@@ -11,21 +11,23 @@ import os
 from pathlib import Path
 from typing import Literal, Optional, Tuple
 
+import torch
 import wandb
 from omegaconf import DictConfig
 
 from .huggingface_utils import download_from_hf
-from .logging import cyan
+from .paths import repository_root
+from .print_utils import cyan
 
 _USER_CKPT_CACHE_DIR = (
     Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    / "okto"
+    / "vera"
     / "checkpoints"
 )
 
 # Anchor "outputs/downloaded" to the repo root, not cwd — submission host and
 # compute node run with different cwds, and a relative path makes them disagree.
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+_REPO_ROOT = repository_root()
 _DOWNLOADED_ROOT = _REPO_ROOT / "outputs" / "downloaded"
 
 
@@ -98,7 +100,6 @@ def is_existing_run(run_path: str) -> bool:
         return True
     except wandb.errors.CommError:
         return False
-    return False
 
 
 def has_checkpoint(run_path: str) -> bool:
@@ -112,7 +113,6 @@ def has_checkpoint(run_path: str) -> bool:
         return False
     except wandb.errors.CommError:
         return False
-    return False
 
 
 def download_checkpoint(
@@ -147,7 +147,7 @@ def download_checkpoint(
     if checkpoint is None:
         # Fallback: pick the highest-version committed model artifact from the
         # run, ignoring aliases. Covers runs where no "latest"/"best" alias
-        # was ever assigned (e.g. 2seo56q5).
+        # was ever assigned.
         all_models = [
             a for a in run.logged_artifacts()
             if a.type == "model" and a.state == "COMMITTED"
@@ -158,14 +158,16 @@ def download_checkpoint(
             except (ValueError, IndexError):
                 checkpoint = all_models[-1]
             print(f"No '{option}' alias found; falling back to {checkpoint.name}:{checkpoint.version}")
-    if checkpoint is None:
-        print(f"No {option} model checkpoint found in {run_path}.")
 
     # Download the checkpoint.
     effective_download_dir = _resolve_download_dir(download_dir)
     root = effective_download_dir / run_path
 
     if force_redownload or not (root / "model.ckpt").exists():
+        if checkpoint is None:
+            raise FileNotFoundError(
+                f"The W&B run {run_path} has no committed model checkpoint to download."
+            )
         try:
             checkpoint.download(root=root)
         except PermissionError:
@@ -195,8 +197,8 @@ def download_pretrained(
 ) -> str:
     """
     Download a pretrained model from the DFoT Hugging Face model hub.
-    Set is_full to True to download the full model
-    (including optimizer states and non-EMA weights).
+    ``name`` is ``pretrained:<file>`` for the released weights, or ``full:<file>``
+    for the full model (including optimizer states and non-EMA weights).
     """
     prefix, name = name.split(":")
     download_from_hf(filename="config.json")
@@ -239,4 +241,45 @@ def download_vae_checkpoints(
 
 
 def wandb_to_local_path(run_path: str) -> Path:
-    return _DOWNLOADED_ROOT / run_path / "model.ckpt"
+    """Local path of a downloaded W&B checkpoint, in the repo or in the user cache."""
+    path = _DOWNLOADED_ROOT / run_path / "model.ckpt"
+    cached = _USER_CKPT_CACHE_DIR / run_path / "model.ckpt"
+    if not path.exists() and cached.exists():
+        return cached
+    return path
+
+
+def extract_flow_decoder_vae_state_dict(ckpt_path: str) -> dict:
+    """Return a WanVAE-compatible state_dict from raw or Lightning checkpoints.
+
+    Supports:
+    - raw VAE state dict keys (already matching WanVAE_)
+    - Lightning checkpoints with nested `state_dict`
+    - common module prefixes: `vae.`, `model.vae.`, `module.vae.`, `module.model.vae.`
+    - `decoder_head.*` alias from WanDecoder training checkpoints
+    """
+    raw = torch.load(
+        ckpt_path,
+        map_location="cpu",
+        weights_only=True,
+        mmap=True,
+    )
+    if not isinstance(raw, dict):
+        return {}
+
+    state_dict = raw.get("state_dict", raw)
+    if not isinstance(state_dict, dict):
+        return {}
+
+    remapped = {}
+    for key, value in state_dict.items():
+        new_key = key
+        for prefix in ("module.model.vae.", "model.vae.", "module.vae.", "vae."):
+            if new_key.startswith(prefix):
+                new_key = new_key[len(prefix):]
+                break
+        if new_key.startswith("decoder_head."):
+            new_key = "decoder.head.2." + new_key[len("decoder_head."):]
+        remapped[new_key] = value
+
+    return remapped

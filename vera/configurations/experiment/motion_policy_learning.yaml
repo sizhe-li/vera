@@ -1,0 +1,48 @@
+defaults:
+  - base_pytorch_exp
+
+tasks: [training]
+
+ema:
+  enable: True
+  decay: 0.9999
+
+training:
+  lr: 4e-4
+  precision: 16-mixed
+  batch_size: 16
+  max_steps: -1
+  max_epochs: 32
+  data:
+    num_workers: 24
+    shuffle: True
+
+  checkpointing:
+    every_n_train_steps: 5000
+    every_n_epochs: null
+
+  optim:
+    gradient_clip_val: 1.0
+  # Finetuning: set override_optim_state: true to use config lr and step 0 when loading a checkpoint
+  override_optim_state: False
+  override_strict_load: False
+
+validation:
+  batch_size: 5
+  val_every_n_step: 5000
+  val_every_n_epoch: null
+  limit_batch: 10
+  data:
+    num_workers: 1
+    shuffle: True
+
+test:
+  batch_size: 5
+  limit_batch: 1.0
+  data:
+    num_workers: 1
+    shuffle: True
+
+reload_dataloaders_every_n_epochs: 1
+
+find_unused_parameters: True

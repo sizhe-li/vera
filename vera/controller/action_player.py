@@ -9,13 +9,13 @@ fudge factors like ``*5000`` are symptoms of getting THIS wrong, not real tuning
   * ``actions_already_metric=False``: multiply each dim by ``action_abs_scale`` to recover physical du.
 
 Gripper: when ``gripper_is_raw`` the server sends a raw float; binarize ``>0.5 -> close``. The
-gripper dim is never multiplied by an arm scale. See CONTROLLER_SPEC §4.
+gripper dim is never multiplied by an arm scale.
 """
 from __future__ import annotations
 
 import logging
 import time
-from typing import List, Optional
+from typing import Optional
 
 import numpy as np
 
@@ -26,7 +26,7 @@ logger = logging.getLogger("vera.controller.action")
 
 
 class GripperZGate:
-    """Adaptive gripper trigger for weak plan_chunk signals (DEPLOY_LOG entry #2 → operator spec).
+    """Adaptive gripper trigger for weak plan_chunk signals (off unless enable_z_gate is called).
 
     Welford running stats over the raw gripper channel, seeded with a prior (μ₀, σ₀, pseudo-count
     n₀) so early steps aren't self-referential. Close when z > +k, open when z < −k, otherwise
@@ -44,19 +44,17 @@ class GripperZGate:
         # negative flicker in the dream's carry phase then cannot drop the payload.
         self.open_k = float(open_k) if open_k is not None else float(k)
         self.open_steps = max(1, int(open_steps))
-        # state-conditioned close (operator entry-#4 reply): the dream's close intent fires a
-        # few cm ABOVE the cube (monocular wrist-view depth ambiguity), so committing on intent
-        # alone closes mid-air. With arrival_dz set, a close commits only once the descent has
-        # decayed (dz > -arrival_dz, m/step): "close when the dream says so AND we've arrived".
-        # NOTE the dz fed here is the dream's PRE-mps descent intent (caller divides the
-        # mps-amplified command by motion_plan_scale, Bug #2 fix 2026-06-12), so the arrival
-        # threshold means the same thing regardless of the mps speed knob.
+        # State-conditioned close: the dream's close intent fires a few cm ABOVE the cube
+        # (monocular wrist-view depth ambiguity), so committing on intent alone closes
+        # mid-air. With arrival_dz set, a close commits only once the descent has decayed
+        # (dz > -arrival_dz, m/step): "close when the dream says so AND we've arrived".
+        # The dz fed here is the dream's descent before motion_plan_scale (the caller divides
+        # the scaled command by it), so the threshold does not depend on that speed knob.
         self.arrival_dz = float(arrival_dz) if arrival_dz is not None else None
-        # Bug #3 fix (2026-06-12): a latched close intent that sees the arm clearly ASCENDING
-        # (dz > descend_thresh) is dropped — the dream gave up this grasp point and the stale
-        # intent must not fire a mid-air close on a later non-descending step (run #6 chunk 4
-        # closed at dz=+0.038 while lifting). descend_thresh = "genuinely ascending" margin
-        # (m/step, pre-mps); a fresh close spike + real descent must re-arm.
+        # A latched close intent that sees the arm clearly ASCENDING (dz > descend_thresh,
+        # m/step before motion_plan_scale) is dropped: the dream gave up this grasp point,
+        # and the stale intent would otherwise close the gripper mid-air on a later
+        # non-descending step. A fresh close spike + real descent re-arm it.
         self._descend_thresh = float(descend_thresh)
         self.reset()
 
@@ -89,10 +87,7 @@ class GripperZGate:
             self._open_run = 0
         if self.close_intent and not self.closed:
             if self.arrival_dz is not None and dz is not None and dz > self._descend_thresh:
-                # Bug #3 (2026-06-12): the arm is clearly ASCENDING — the dream gave up this
-                # grasp point (judged it arrived too high and moved on). Drop the stale latched
-                # intent so it can't fire as a mid-air close later (run #6 chunk 4 closed at
-                # dz=+0.038 while lifting). A fresh close spike + real descent must re-arm it.
+                # the arm is clearly ASCENDING: drop the stale latched intent (see __init__)
                 self.close_intent = False
             else:
                 # arrival: descent has decayed (dz > -arrival_dz). Descending steps (dz <=
@@ -112,20 +107,19 @@ class ActionPlayer:
         self.gripper_is_raw = bool(config.gripper_is_raw)
         self.gripper_dim = int(config.gripper_dim_index)
         self.z_gate: Optional[GripperZGate] = None   # off by default; enable_z_gate() to opt in
-        # Chunk-level translation budget (meters of total path per chunk). The per-step clamp
-        # alone cannot bound sustained speed: 10 consecutive clamped 3 cm steps = 0.45 m/s for a
-        # whole chunk (the "too fast" dive of 2026-06-11 21:39, mps=1.5 hand-only). If the chunk's
-        # summed |xyz| exceeds this, translation is scaled down uniformly (direction/shape kept) —
-        # the old droid stack's max-trans guard (validated 0.15-0.21 in the May recipes).
+        # Chunk-level translation budget (meters of total path per chunk), off by default. The
+        # per-step clamp alone cannot bound sustained speed: 10 consecutive clamped 3 cm steps =
+        # 0.45 m/s for a whole chunk. If the chunk's summed |xyz| exceeds this, translation is
+        # scaled down uniformly (direction/shape kept).
         self.max_chunk_trans: Optional[float] = None
         # Server motion_plan_scale (mps), mirrored here so the z-gate arrival test can divide
-        # the mps-amplified commanded descent back to the dream's PRE-mps intent (Bug #2 fix
-        # 2026-06-12) — otherwise the close-commit moment silently shifts as mps changes.
+        # the scaled commanded descent back to the dream's own descent — otherwise the
+        # close-commit moment would shift as mps changes.
         self.gripper_mps: float = 1.0
         # Per-step translation clamp applied downstream by the backend (m). Used only to compute
-        # honest rails telemetry (rails_bound / executed_trans) for the server's adaptive gain.
+        # the rails telemetry (rails_bound / executed_trans) for the server's adaptive gain.
         self.step_trans_clamp: float = 0.03
-        # Rails telemetry from the LAST played chunk (anti-windup feedback, operator 21a8dc1):
+        # Rails telemetry from the LAST played chunk (anti-windup feedback for that gain):
         # whether any rail clipped translation, and the net post-clip translation path actually
         # commanded. Sent with the NEXT infer so the gain estimator skips rails-bound evidence.
         self.last_rails_bound: Optional[bool] = None
@@ -166,10 +160,10 @@ class ActionPlayer:
             if self.z_gate is not None:
                 # adaptive z-score gate: stateful close/open/hold from the RAW signal stream.
                 # dz (commanded z delta, metric m/step) feeds the arrival condition.
-                # z logged per step so the operator can calibrate k (DEPLOY_LOG entry #2 §2).
+                # z is logged per step so the operator can calibrate k.
                 states = np.empty(out.shape[0], dtype=np.float32)
                 for i, r in enumerate(raw[:, gi]):
-                    # Bug #2: feed the PRE-mps descent (÷ mps) so arrival_dz is mps-invariant.
+                    # feed the descent before motion_plan_scale (÷ mps) so arrival_dz ignores it
                     dz = (float(out[i, 2]) / self.gripper_mps) if (D > 2 and self.gripper_mps) else None
                     z, closed = self.z_gate.update(float(r), dz=dz)
                     states[i] = 1.0 if closed else 0.0
@@ -211,7 +205,7 @@ class ActionPlayer:
                 logger.warning("[max-trans] chunk path %.3fm > budget %.3fm — translation scaled x%.2f",
                                path, self.max_chunk_trans, scale)
         if phys.shape[1] >= 3:
-            # honest rails telemetry: replicate the backend's per-step clamp to compute the net
+            # rails telemetry: replicate the backend's per-step clamp to compute the net
             # translation actually commanded; flag bound if either rail clipped anything.
             c = self.step_trans_clamp
             clipped = np.clip(phys[:H, :3], -c, c)

@@ -1,7 +1,7 @@
-"""vera deploy protocol — thin msgpack/websocket transport (DreamZero-derived).
+"""vera deploy protocol — thin msgpack/websocket transport (adapted from DreamZero).
 
-See docs/SERVER_PROTOCOL_SPEC.md. State lives in the policy; this package is model-agnostic
-(serves any BasePolicy, AR or bidirectional).
+State lives in the policy; this package is model-agnostic (serves any BasePolicy, AR or
+bidirectional).
 """
 from .base_policy import BasePolicy
 from .server_config import VeraServerConfig, PROTOCOL_VERSION

@@ -2,11 +2,8 @@
 
 A ``Source`` enumerates episodes for one data source (DROID, allegro_sim, mimicgen, pusht) and
 resolves each episode's per-view video / flow / packed-NPZ / trajectory paths, plus its native fps.
-This replaces BOTH original discovery paths (okto ``metadata_builder.py`` JSON cache and flow-planner
-``droid_flow`` CSV metadata) with one cache that serves both consumers.
-
-Phase 0 = contract + ``DroidSource`` skeleton + native-fps table. Phase 3 ports the actual walk/cache
-from the two originals.
+Video sources are listed by a metadata CSV, packed sources by an ``index.json``; both stages use
+the same episode list.
 """
 
 from __future__ import annotations
@@ -16,14 +13,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Sequence
 
-# Per-source native fps (from the original combined_4env: DROID=30, others=10). Used by FrameSamplerConfig.
+# Per-source native fps (DROID=30, others=10). Used by FrameSamplerConfig.
 NATIVE_FPS: Dict[str, int] = {
     "droid": 30,
     "allegro_sim": 10,
     "allegro_real": 10,
     "mimicgen": 10,
     "robomimic": 10,  # packed mimicgen/robomimic episodes (cfg name="robomimic")
-    "iiwa": 10,
     "pusht": 10,
 }
 
@@ -63,26 +59,22 @@ class Source(abc.ABC):
 
 class DroidSource(Source):
     """DROID raw (ext1/ext2/wrist) — discovery from the success-filtered, captioned
-    multiview CSV that flow-planner's ``DroidFlowDataset`` consumes.
+    multiview metadata CSV.
 
     The DROID metadata CSV is a WIDE, one-row-per-trajectory table (NO ``view``
     column): each row carries ``view_{ext1,ext2,wrist}_video_path`` columns, an
-    anchor ``video_path`` (the ext1 view), ``fps`` (= flow-planner ``override_fps``,
-    stamped into ``record["fps"]``), ``n_frames``, ``height``/``width``, ``success``
-    and caption columns (``gemini_caption``/``original_caption``). flow-planner's
-    ``_load_records`` keeps only rows that pass filtering; the ``_cleaned_`` CSV is
-    already success-filtered to ``success/`` trajectories, but we additionally drop
-    any ``success==False`` row (and any ``failure/`` path) so vera enumerates exactly
-    the same episode set even if pointed at an unfiltered CSV.
+    anchor ``video_path`` (the ext1 view), ``fps``, ``n_frames``, ``height``/``width``,
+    ``success`` and caption columns (``gemini_caption``/``original_caption``). The
+    ``_cleaned_`` CSV is already success-filtered to ``success/`` trajectories; any
+    ``success==False`` row (and any ``failure/`` path) is dropped as well, so an
+    unfiltered CSV gives the same episode set.
 
     Accepts ``metadata_path`` (the subset cfg points at a CSV relative to or under
     ``data_root``) and ``concat_views`` (canonical left->right view order for the
     tiled WAN canvas). Populates ``Episode.meta`` with caption (priority
     ``caption``->``gemini_caption``->``original_caption``), ``task_class`` and native
-    ``height``/``width``, mirroring flow-planner ``video_base.py`` lines 165-172 +
-    229. Per-view frame counts can differ; the loader resolves the shortest at load
-    time (``DroidViewLoader.effective_num_frames``) to match flow-planner's
-    ``min_n_frames``."""
+    ``height``/``width``. Per-view frame counts can differ; the loader resolves the
+    shortest at load time (``DroidViewLoader.effective_num_frames``)."""
 
     name = "droid"
     CANONICAL_VIEWS = ("ext1", "ext2", "wrist")
@@ -99,8 +91,8 @@ class DroidSource(Source):
         self._concat_views = list(concat_views) if concat_views else None
 
     def _resolve_csv(self) -> Path:
-        # combined_4env points metadata_path at a CSV under data_root (relative name);
-        # also accept an absolute path or a bare glob fallback.
+        # metadata_path is a CSV under data_root (relative name) or an absolute path;
+        # without it, the first metadata_*.csv under data_root is used.
         if self._metadata_path is not None:
             cand = self._metadata_path
             if cand.is_file():
@@ -146,7 +138,7 @@ class DroidSource(Source):
         csv_path = self._resolve_csv()
         with open(csv_path, newline="") as f:
             for row in csv.DictReader(f):
-                # Success filter (flow-planner enumerates only success/ trajectories).
+                # Success filter: keep only successful trajectories.
                 if "success" in row and not self._truthy(row.get("success")):
                     continue
                 anchor = row.get("video_path") or ""
@@ -210,18 +202,19 @@ class LongFormatVideoSource(Source):
         concat_views: Sequence[str] | None = None,
     ):
         super().__init__(data_root)
-        # Explicit metadata CSV (combined_4env subsets point at an absolute path that
-        # is NOT under data_root). Falls back to CSV_GLOB under data_root.
+        # Explicit metadata CSV: a name under data_root or a path, which may lie outside
+        # data_root. Falls back to CSV_GLOB under data_root.
         self._metadata_path = Path(metadata_path) if metadata_path else None
         # Canonical view order (the subset cfg's ``concat_views``). When set, episodes
-        # are emitted with views in this exact order (so the tiled layout matches
-        # flow-planner _load_video_concat's left->right view order). Rows whose view is
-        # not in this set are ignored.
+        # are emitted with views in this exact order, which is the left-to-right order
+        # of the tiled canvas. Rows whose view is not in this set are ignored.
         self._concat_views = list(concat_views) if concat_views else None
 
     def _resolve_csv(self) -> Path:
-        if self._metadata_path is not None and self._metadata_path.is_file():
-            return self._metadata_path
+        if self._metadata_path is not None:
+            for cand in (self._metadata_path, self.data_root / self._metadata_path):
+                if cand.is_file():
+                    return cand
         csvs = sorted(self.data_root.glob(self.CSV_GLOB)) or sorted(self.data_root.glob("*.csv"))
         if not csvs:
             raise FileNotFoundError(
@@ -230,7 +223,7 @@ class LongFormatVideoSource(Source):
         return csvs[0]
 
     def _caption(self, row: Dict[str, Any]) -> str:
-        # flow-planner video_base.py lines 165-171: caption priority.
+        # Caption priority: caption, then gemini_caption, then original_caption.
         for key in ("caption", "gemini_caption", "original_caption"):
             val = row.get(key)
             if val not in (None, "", "nan"):
@@ -256,16 +249,15 @@ class LongFormatVideoSource(Source):
             by_view = {r["view"]: r for r in rows}
             # Anchor row (the trajectory's CSV record). With the dualview mimicgen CSV
             # there is ONE row per trajectory (view=agentview_image_rgb) and the second
-            # view is resolved from the filesystem convention, exactly like flow-planner
-            # droid_flow._resolve_view_video_path. With a true per-view long CSV (e.g.
-            # allegro) every concat view has its own row.
+            # view is resolved from the file layout below. With a true per-view long CSV
+            # (e.g. allegro) every concat view has its own row.
             r0 = rows[0]
             if self._concat_views is not None:
                 order = list(self._concat_views)
             else:
                 order = [r["view"] for r in rows]
-            # flow-planner _resolve_view_video_path(record, view): prefer a
-            # `view_{view}_video_path` column; else traj_dir/{view}.mp4 where
+            # Per-view path: prefer a `view_{view}_video_path` column, then the view's
+            # own row; else traj_dir/{view}.mp4 where
             # traj_dir = data_root / Path(record["video_path"]).parent.
             traj_dir = self.data_root / Path(r0["video_path"]).parent
             paths: Dict[str, str] = {}
@@ -293,8 +285,8 @@ class LongFormatVideoSource(Source):
                         "task_class": str(r0.get("task_class") or ""),
                         "native_height": int(float(r0.get("height", 0) or 0)),
                         "native_width": int(float(r0.get("width", 0) or 0)),
-                        # The per-row video_path of the first view, used by the WAN
-                        # output `video_path` key (flow-planner sets it from record).
+                        # The per-row video_path of the first view, returned as the
+                        # WAN sample's `video_path` key.
                         "video_path": r0.get("video_path", ""),
                     },
                 )
@@ -304,20 +296,19 @@ class LongFormatVideoSource(Source):
 
 
 class PackedSource(Source):
-    """Discovery for okto's packed-NPZ format (one ``.npz`` per episode).
+    """Discovery for the packed-NPZ format (one ``.npz`` per episode).
 
-    Replaces okto ``metadata_builder.build_metadata`` for the packed path: enumerate
-    episodes from ``index.json`` (a flat list of shard-relative ``.npz`` paths, written
+    Episodes are enumerated from ``index.json`` (a flat list of shard-relative ``.npz`` paths, written
     by the packer) and resolve each episode's packed metadata (num_frames, views,
     flow/trajectory entries) lazily on first access — so a 9000-episode root costs no
     I/O at construction time. The native-fps table (``NATIVE_FPS``) is keyed by
-    ``self.name`` so any embodiment routed here (robomimic/mimicgen/iiwa/pusht) gets the
+    ``self.name`` so any embodiment routed here (robomimic/mimicgen/pusht) gets the
     right fps without hardcoding.
 
     Each :class:`Episode` carries ``paths={"packed_npz": <abs path>}`` and a ``packed``
     summary (rgb/flow/trajectory entry descriptors); the :class:`PackedViewLoader`
-    consumes both. Mirrors okto's per-episode ``meta`` dict shape:
-    ``{"paths": {"packed_npz": ...}, "views": [...], "num_frames": N, "packed": {...}}``.
+    consumes both. After :meth:`resolve_episode` the episode holds
+    ``paths={"packed_npz": ..., "packed": {...}}``, ``views=[...]`` and ``num_frames=N``.
     """
 
     name = "robomimic"
@@ -377,8 +368,7 @@ class PackedSource(Source):
 
         Idempotent + cached on the Episode (``num_frames`` >= 0 means resolved). The
         view set is intersected with the configured cfg views (preserving cfg order)
-        so an embodiment with extra packed views still trains on the requested set —
-        matching okto ``_build_one_packed_episode``'s ``selected_views``.
+        so an embodiment with extra packed views still trains on the requested set.
         """
         if episode.num_frames >= 0:
             return episode

@@ -1,0 +1,5 @@
+# @DPT/XL — extra-large DPT: large backbone + XL neck
+algorithm:
+  model:
+    backbone_preset: large
+    neck_preset: XL

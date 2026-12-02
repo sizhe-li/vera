@@ -1,89 +1,148 @@
-import collections
+"""Allegro hand cube rotation runner (docs/ALLEGRO.md).
+
+The Allegro-Sim environment is the separately installed package in allegro_env/
+(pip install -e ./allegro_env). With it installed the runner needs no settings: it takes
+make_env, get_default_q_cameras, register_resolvers and load_hydra_cfg from the package's
+modules and uses the package's env config of each turn direction. The package is loaded by
+name when a runner is built, not when vera is imported.
+
+AllegroRunnerCfg.env_modules or VERA_ALLEGRO_ENV_MODULES (comma-separated) name other
+modules, and AllegroRunnerCfg.env_configs or VERA_ALLEGRO_ENV_CONFIGS
+("clockwise=PATH,counterclockwise=PATH") other config files. The packaged configs are the
+defaults only with the packaged modules.
+"""
 import copy
-import concurrent.futures
+import importlib
+import importlib.resources
 import itertools
 import json
-import multiprocessing
 import os
 import time
-import urllib.error
-import urllib.request
-import warnings
-import atexit
-import threading
-from dataclasses import dataclass, field
+import types
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Literal, Optional
 
 import gymnasium as gym
 import mediapy as media
 import numpy as np
 import torch
 import tqdm
-from crm.common import load_hydra_cfg
-from crm.hardware_station.station import MakeHardwareStation, load_scenario
-from crm.pipeline.resolvers import register_resolvers
-from omegaconf import OmegaConf
 from vera.env_runner.base_runner import BaseRunner, BaseRunnerCfg, rr
+from vera.env_runner.results import RunResults, format_run_results  # noqa: F401
 from vera.policy.base_policy import BasePolicy, PolicyObservation, PolicyOutput
-from vera.utils.logging import cyan
-from vera.utils.drake_scenario_utils import maybe_make_scaled_camera_scenario
+from vera.utils.print_utils import cyan
+from vera.env_runner.drake_scenario_utils import maybe_make_scaled_camera_scenario
+from vera.env_runner.allegro_blender import (
+    RenderObsKey,
+    _camera_names_from_render_obs_key,
+    _color_image_key,
+    _normalize_base_urls,
+    rerender_rgbs_in_blender,
+)
 from PIL import Image
-from pydrake.all import RenderEngineGltfClientParams, Simulator
-from scenarios.util.scenario_utils import get_default_package_xmls
-from tasks_diffusion_policy.neural_jacobian.allegro.env import (
-    get_default_q_cameras,
-    make_env,
-)
-from tasks_diffusion_policy.neural_jacobian.common.common_env import (
-    get_color_image_port_name_from_camera_name,
-)
-from tasks_diffusion_policy.neural_jacobian.common.display_check import (
-    if_docker_then_check_display_and_x_server,
-)
-from tasks_diffusion_policy.neural_jacobian.common.paths import (
-    NEURAL_JACOBIAN_DIR,
-)
 
-RenderObsKey = str | list[str]
 
-_BLENDER_RERENDER_CACHE: dict[tuple[str, str], dict[str, Any]] = {}
+ENV_MODULES_VARIABLE = "VERA_ALLEGRO_ENV_MODULES"
+ENV_CONFIGS_VARIABLE = "VERA_ALLEGRO_ENV_CONFIGS"
+_ENV_FUNCTIONS = ("make_env", "get_default_q_cameras", "register_resolvers", "load_hydra_cfg")
+_SEE_DOCS = "see docs/ALLEGRO.md"
+
+# The environment package in allegro_env/: the modules that provide _ENV_FUNCTIONS, and its
+# files, as paths inside DEFAULT_ENV_PACKAGE.
+DEFAULT_ENV_PACKAGE = "neural_jacobian_release"
+DEFAULT_ENV_MODULES = (
+    "neural_jacobian_release.allegro.env",
+    "neural_jacobian_release.common.config",
+)
+DEFAULT_ENV_CONFIG_FILES = {
+    "clockwise": "allegro/config/eval_clockwise.yaml",
+    "counterclockwise": "allegro/config/eval_counterclockwise.yaml",
+}
+DEFAULT_BLENDER_SCENARIO_FILE = "scenarios/allegro_hand_and_box_3cam_blender.scenario.yaml"
+DEFAULT_BLENDER_RENDERER = "neural_jacobian_release.common.scenario_renderer:ScenarioRenderer"
+
 _BLENDER_URL_COUNTER = itertools.count()
 _DEFAULT_ALLEGRO_CAMERA_ORDER = ["camera_0", "camera_1", "camera_2"]
 _DEFAULT_ALLEGRO_RENDER_SIZE = 128
-_BLENDER_PROCESS_POOLS: dict[int, concurrent.futures.ProcessPoolExecutor] = {}
-_BLENDER_PROCESS_POOLS_LOCK = threading.Lock()
 
 
-def _normalize_base_urls(
-    *,
-    base_url: str | None = None,
-    base_urls: list[str] | None = None,
-) -> list[str]:
-    urls = [url for url in (base_urls or []) if str(url).strip()]
-    if not urls and base_url:
-        urls = [base_url]
-    if not urls:
-        raise ValueError("At least one Blender base URL is required.")
-    return urls
+def _env_module_names(modules: list[str] | None) -> list[str]:
+    """The argument, else VERA_ALLEGRO_ENV_MODULES, else the environment package's modules."""
+    names = list(modules or []) or [
+        name.strip() for name in os.environ.get(ENV_MODULES_VARIABLE, "").split(",") if name.strip()
+    ]
+    return names or list(DEFAULT_ENV_MODULES)
 
 
-def _check_blender_server_reachable(
-    base_url: str,
-    timeout_s: float = 3.0,
-) -> None:
-    root_url = base_url.rstrip("/") + "/"
+def _env_functions(names: list[str]) -> types.SimpleNamespace:
+    """make_env and the other entry points, from the modules `names`."""
     try:
-        with urllib.request.urlopen(root_url, timeout=timeout_s) as response:
-            status = getattr(response, "status", None)
-            if status is not None and int(status) >= 400:
-                raise RuntimeError(
-                    f"Blender server unhealthy at {root_url}: HTTP {status}"
-                )
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise RuntimeError(
-            f"Failed to reach Blender server at {root_url}: {exc}"
-        ) from exc
+        loaded = [importlib.import_module(name) for name in names]
+    except ModuleNotFoundError as error:
+        if names == list(DEFAULT_ENV_MODULES) and error.name == DEFAULT_ENV_PACKAGE:
+            raise RuntimeError(
+                "The Allegro-Sim environment package is not installed: run "
+                "`pip install -e ./allegro_env` from the repository root, or name another "
+                f"environment's modules in {ENV_MODULES_VARIABLE} (or AllegroRunnerCfg.env_modules); "
+                f"{_SEE_DOCS}."
+            ) from error
+        raise
+    found = {}
+    for function in _ENV_FUNCTIONS:
+        module = next((module for module in loaded if hasattr(module, function)), None)
+        if module is None:
+            raise RuntimeError(f"None of the modules {names} provides {function}; {_SEE_DOCS}.")
+        found[function] = getattr(module, function)
+    return types.SimpleNamespace(**found)
+
+
+def _packaged_file(name: str) -> str | None:
+    """Path of a file of the environment package, or None when the package does not have it."""
+    try:
+        root = importlib.resources.files(DEFAULT_ENV_PACKAGE)
+    except ModuleNotFoundError:
+        return None
+    path = Path(str(root.joinpath(*name.split("/"))))
+    return str(path) if path.is_file() else None
+
+
+def _packaged_env_configs() -> dict[str, str]:
+    """The environment package's env config file per turn direction."""
+    paths = {direction: _packaged_file(name) for direction, name in DEFAULT_ENV_CONFIG_FILES.items()}
+    return {direction: path for direction, path in paths.items() if path}
+
+
+def _env_configs(configs: dict[str, str] | None) -> dict[str, str]:
+    """Env config file per turn direction, from the argument or VERA_ALLEGRO_ENV_CONFIGS."""
+    if configs:
+        return dict(configs)
+    out = {}
+    for item in os.environ.get(ENV_CONFIGS_VARIABLE, "").split(","):
+        if item.strip():
+            direction, sep, path = item.partition("=")
+            if not sep:
+                raise ValueError(f"{ENV_CONFIGS_VARIABLE} entries are DIRECTION=PATH, got {item!r}")
+            out[direction.strip()] = path.strip()
+    return out
+
+
+def _existing_file(path: str, setting: str) -> Path:
+    resolved = Path(path).expanduser()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"{setting}: {path} is not a file")
+    return resolved.resolve()
+
+
+def _renderer_name(scenario: Any) -> str:
+    names = []
+    for camera in scenario.cameras.values():
+        renderer = camera.renderer_class
+        if not isinstance(renderer, str):
+            renderer = type(renderer).__name__.removesuffix("Params")
+        if renderer and renderer not in names:
+            names.append(renderer)
+    return ",".join(names)
 
 
 def _coerce_rgb_channels(value: Any) -> np.ndarray:
@@ -112,44 +171,18 @@ def _canonicalize_render_obs_key(
             for camera_name in camera_names
             if camera_name not in ordered_camera_names
         )
-        return [
-            get_color_image_port_name_from_camera_name(camera_name)
-            for camera_name in ordered_camera_names
-        ]
+        return [_color_image_key(camera_name) for camera_name in ordered_camera_names]
 
     keys = [render_obs_key] if isinstance(render_obs_key, str) else list(render_obs_key)
     resolved: list[str] = []
     for key in keys:
         if key in camera_names:
-            resolved.append(get_color_image_port_name_from_camera_name(key))
+            resolved.append(_color_image_key(key))
             continue
         resolved.append(key)
     if isinstance(render_obs_key, str):
         return resolved[0]
     return resolved
-
-
-def _camera_names_from_render_obs_key(
-    render_obs_key: RenderObsKey,
-    *,
-    available_camera_names: list[str],
-) -> list[str]:
-    keys = [render_obs_key] if isinstance(render_obs_key, str) else list(render_obs_key)
-    out: list[str] = []
-    for key in keys:
-        if key in available_camera_names:
-            out.append(key)
-            continue
-        prefix = "color_image_"
-        if key.startswith(prefix):
-            camera_name = key[len(prefix) :]
-            if camera_name in available_camera_names:
-                out.append(camera_name)
-                continue
-        raise KeyError(
-            f"Expected camera name or color image key for Blender rerender, got: {key}"
-        )
-    return out
 
 
 def _resolve_render_obs(
@@ -262,432 +295,30 @@ def _resize_selected_rgb_observations(
     return resized_obs
 
 
-def _apply_blender_base_url_override(scenario: Any, base_url: str) -> None:
-    for camera in scenario.cameras.values():
-        if isinstance(camera.renderer_class, RenderEngineGltfClientParams):
-            camera.renderer_class.base_url = base_url
-
-
-def _get_blender_rerender_bundle(
-    *,
-    scenario_path: Path,
-    base_url: str,
-) -> dict[str, Any]:
-    resolved_scenario_path = scenario_path.expanduser().resolve()
-    cache_key = (str(resolved_scenario_path), base_url)
-    if cache_key in _BLENDER_RERENDER_CACHE:
-        return _BLENDER_RERENDER_CACHE[cache_key]
-
-    scenario = load_scenario(filename=resolved_scenario_path)
-    _apply_blender_base_url_override(scenario, base_url=base_url)
-
-    camera_body_names = [
-        camera.X_PB.base_frame.split("::")[0] for camera in scenario.cameras.values()
-    ]
-    station = MakeHardwareStation(
-        scenario,
-        meshcat=None,
-        package_xmls=get_default_package_xmls(),
-        hardware=False,
-        visualize=False,
-        disable_gravity=camera_body_names,
-    )
-    simulator = Simulator(station)
-    simulator.Initialize()
-    context = simulator.get_mutable_context()
-    plant = station.GetSubsystemByName("plant")
-    plant_context = plant.GetMyMutableContextFromRoot(context)
-
-    bundle = {
-        "station": station,
-        "context": context,
-        "plant": plant,
-        "plant_context": plant_context,
-        "camera_names": [camera.name for camera in scenario.cameras.values()],
-        "expected_qv_size": plant.num_positions() + plant.num_velocities(),
-        "base_url": base_url,
-    }
-    _BLENDER_RERENDER_CACHE[cache_key] = bundle
-    return bundle
-
-
-def _set_blender_bundle_state_from_obs(
-    bundle: dict[str, Any],
-    obs: dict[str, Any],
-) -> np.ndarray:
-    qv = np.asarray(obs["qv"]).reshape((-1,))
-    if qv.size != bundle["expected_qv_size"]:
-        raise ValueError(
-            f"Bad qv size: got {qv.size}, expected {bundle['expected_qv_size']}"
-        )
-
-    if "time" in obs:
-        bundle["context"].SetTime(float(obs["time"]))
-    bundle["plant"].SetPositionsAndVelocities(
-        bundle["plant_context"],
-        qv,
-    )
-    return qv
-
-
-def _rerender_camera_batch_on_url(
-    *,
-    obs: dict[str, Any],
-    scenario_path: Path,
-    base_url: str,
-    camera_names: list[str],
-) -> dict[str, np.ndarray]:
-    _check_blender_server_reachable(base_url)
-    bundle = _get_blender_rerender_bundle(
-        scenario_path=scenario_path,
-        base_url=base_url,
-    )
-    _set_blender_bundle_state_from_obs(bundle, obs)
-
-    rerendered_images: dict[str, np.ndarray] = {}
-    for camera_name in camera_names:
-        color_port_name = get_color_image_port_name_from_camera_name(camera_name)
-        try:
-            rgba = (
-                bundle["station"]
-                .GetOutputPort(color_port_name)
-                .Eval(bundle["context"])
-                .data
-            )
-        except RuntimeError as exc:
-            raise RuntimeError(
-                "Blender RGB rerender failed for "
-                f"{camera_name} via {base_url}. "
-                "The Blender server is reachable but could not render the scene. "
-                "If the error mentions `bpy.ops.import_scene.gltf` or missing "
-                "Blender operators, restart the render servers from a working "
-                "drake-blender checkout with the expected settings file."
-            ) from exc
-        rerendered_images[color_port_name] = np.array(rgba, copy=True)
-    return rerendered_images
-
-
-def _candidate_blender_urls(
-    *,
-    urls: list[str],
-    preferred_url: str,
-) -> list[str]:
-    ordered_urls = [preferred_url]
-    ordered_urls.extend(url for url in urls if url != preferred_url)
-    return ordered_urls
-
-
-def _camera_batches_for_urls(
-    *,
-    requested_camera_names: list[str],
-    urls: list[str],
-    url_index: int,
-) -> collections.OrderedDict[str, list[str]]:
-    camera_batches_by_url: collections.OrderedDict[str, list[str]] = (
-        collections.OrderedDict()
-    )
-    for camera_offset, camera_name in enumerate(requested_camera_names):
-        assigned_url = urls[(url_index + camera_offset) % len(urls)]
-        camera_batches_by_url.setdefault(assigned_url, []).append(camera_name)
-    return camera_batches_by_url
-
-
-def _rerender_camera_batch_with_failover(
-    *,
-    obs: dict[str, Any],
-    scenario_path: Path,
-    candidate_urls: list[str],
-    camera_names: list[str],
-) -> dict[str, np.ndarray]:
-    render_errors: list[tuple[str, Exception]] = []
-    for candidate_url in candidate_urls:
-        try:
-            return _rerender_camera_batch_on_url(
-                obs=obs,
-                scenario_path=scenario_path,
-                base_url=candidate_url,
-                camera_names=camera_names,
-            )
-        except Exception as exc:
-            _BLENDER_RERENDER_CACHE.clear()
-            render_errors.append((candidate_url, exc))
-            if len(candidate_urls) > 1:
-                warnings.warn(
-                    "Blender rerender via "
-                    f"{candidate_url} failed for cameras {camera_names}; "
-                    "retrying on another server.",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-
-    tried_urls = [url for url, _ in render_errors]
-    last_url, last_error = render_errors[-1]
-    raise RuntimeError(
-        "Blender RGB rerender failed after trying "
-        f"{tried_urls} for cameras {camera_names}. "
-        f"Last failing URL: {last_url}."
-    ) from last_error
-
-
-def _rerender_camera_batch_with_failover_subprocess(
-    *,
-    obs: dict[str, Any],
-    scenario_path: str,
-    candidate_urls: list[str],
-    camera_names: list[str],
-) -> dict[str, np.ndarray]:
-    return _rerender_camera_batch_with_failover(
-        obs=obs,
-        scenario_path=Path(scenario_path),
-        candidate_urls=candidate_urls,
-        camera_names=camera_names,
-    )
-
-
-def _rerender_camera_batches_sequentially(
-    *,
-    obs: dict[str, Any],
-    scenario_path: Path,
-    camera_batches_by_url: collections.OrderedDict[str, list[str]],
-    urls: list[str],
-) -> dict[str, np.ndarray]:
-    rerendered_images: dict[str, np.ndarray] = {}
-    for assigned_url, assigned_camera_names in camera_batches_by_url.items():
-        rerendered_images.update(
-            _rerender_camera_batch_with_failover(
-                obs=obs,
-                scenario_path=scenario_path,
-                candidate_urls=_candidate_blender_urls(
-                    urls=urls,
-                    preferred_url=assigned_url,
-                ),
-                camera_names=assigned_camera_names,
-            )
-        )
-    return rerendered_images
-
-
-def _multiview_parallel_backend() -> str:
-    backend = os.environ.get("ALLEGRO_BLENDER_MULTIVIEW_BACKEND", "process")
-    normalized = backend.strip().lower()
-    if normalized not in {"process", "thread", "sequential"}:
-        warnings.warn(
-            "Unknown ALLEGRO_BLENDER_MULTIVIEW_BACKEND="
-            f"{backend!r}; falling back to 'process'.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        return "process"
-    return normalized
-
-
-def _get_blender_process_pool(
-    worker_count: int,
-) -> concurrent.futures.ProcessPoolExecutor:
-    with _BLENDER_PROCESS_POOLS_LOCK:
-        pool = _BLENDER_PROCESS_POOLS.get(worker_count)
-        if pool is None:
-            pool = concurrent.futures.ProcessPoolExecutor(
-                max_workers=worker_count,
-                mp_context=multiprocessing.get_context("spawn"),
-            )
-            _BLENDER_PROCESS_POOLS[worker_count] = pool
-        return pool
-
-
-def _shutdown_blender_process_pools() -> None:
-    with _BLENDER_PROCESS_POOLS_LOCK:
-        pools = list(_BLENDER_PROCESS_POOLS.values())
-        _BLENDER_PROCESS_POOLS.clear()
-    for pool in pools:
-        pool.shutdown(wait=False, cancel_futures=True)
-
-
-atexit.register(_shutdown_blender_process_pools)
-
-
-def rerender_rgbs_in_blender(
-    obs: dict[str, Any],
-    *,
-    render_obs_key: RenderObsKey,
-    scenario_path: Path,
-    base_url: str | None = None,
-    base_urls: list[str] | None = None,
-    camera_names: list[str] | None = None,
-    url_index: int = 0,
-) -> dict[str, Any]:
-    urls = _normalize_base_urls(base_url=base_url, base_urls=base_urls)
-    resolved_base_url = urls[url_index % len(urls)]
-    _check_blender_server_reachable(resolved_base_url)
-    bundle = _get_blender_rerender_bundle(
-        scenario_path=scenario_path,
-        base_url=resolved_base_url,
-    )
-    requested_camera_names = (
-        camera_names
-        if camera_names is not None
-        else _camera_names_from_render_obs_key(
-            render_obs_key,
-            available_camera_names=bundle["camera_names"],
-        )
-    )
-
-    rerendered_obs = dict(obs)
-    if len(urls) == 1 or len(requested_camera_names) <= 1:
-        rerendered_obs.update(
-            _rerender_camera_batch_with_failover(
-                obs=obs,
-                scenario_path=scenario_path,
-                candidate_urls=_candidate_blender_urls(
-                    urls=urls,
-                    preferred_url=resolved_base_url,
-                ),
-                camera_names=requested_camera_names,
-            )
-        )
-        return rerendered_obs
-
-    camera_batches_by_url = _camera_batches_for_urls(
-        requested_camera_names=requested_camera_names,
-        urls=urls,
-        url_index=url_index,
-    )
-    worker_count = min(len(camera_batches_by_url), len(requested_camera_names))
-    parallel_backend = _multiview_parallel_backend()
-    if parallel_backend == "sequential":
-        rerendered_obs.update(
-            _rerender_camera_batches_sequentially(
-                obs=obs,
-                scenario_path=scenario_path,
-                camera_batches_by_url=camera_batches_by_url,
-                urls=urls,
-            )
-        )
-        return rerendered_obs
-    try:
-        if parallel_backend == "thread":
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=worker_count
-            ) as pool:
-                future_to_url = {
-                    pool.submit(
-                        _rerender_camera_batch_with_failover,
-                        obs=obs,
-                        scenario_path=scenario_path,
-                        candidate_urls=_candidate_blender_urls(
-                            urls=urls,
-                            preferred_url=assigned_url,
-                        ),
-                        camera_names=assigned_camera_names,
-                    ): assigned_url
-                    for assigned_url, assigned_camera_names in camera_batches_by_url.items()
-                }
-                for future in concurrent.futures.as_completed(future_to_url):
-                    rerendered_obs.update(future.result())
-        else:
-            pool = _get_blender_process_pool(worker_count)
-            future_to_url = {
-                pool.submit(
-                    _rerender_camera_batch_with_failover_subprocess,
-                    obs=obs,
-                    scenario_path=str(scenario_path),
-                    candidate_urls=_candidate_blender_urls(
-                        urls=urls,
-                        preferred_url=assigned_url,
-                    ),
-                    camera_names=assigned_camera_names,
-                ): assigned_url
-                for assigned_url, assigned_camera_names in camera_batches_by_url.items()
-            }
-            for future in concurrent.futures.as_completed(future_to_url):
-                rerendered_obs.update(future.result())
-    except Exception as exc:
-        # GPU-backed drake-blender can intermittently fail when multiple render
-        # requests race at the same time. Clear the cached rerender bundles and
-        # retry the same fanout sequentially instead of aborting the notebook.
-        _BLENDER_RERENDER_CACHE.clear()
-        warnings.warn(
-            "Parallel multiview Blender rerender "
-            f"(backend={parallel_backend}) failed; retrying sequentially. "
-            f"Original error: {exc!r}",
-            RuntimeWarning,
-            stacklevel=2,
-        )
-        rerendered_obs.update(
-            _rerender_camera_batches_sequentially(
-                obs=obs,
-                scenario_path=scenario_path,
-                camera_batches_by_url=camera_batches_by_url,
-                urls=urls,
-            )
-        )
-    return rerendered_obs
-
-
-def rerender_obs_sequence_in_blender(
-    obs_sequence: list[dict[str, Any]],
-    *,
-    render_obs_key: RenderObsKey,
-    scenario_path: Path,
-    base_url: str | None = None,
-    base_urls: list[str] | None = None,
-    camera_names: list[str] | None = None,
-    max_workers: int | None = None,
-) -> list[dict[str, Any]]:
-    urls = _normalize_base_urls(base_url=base_url, base_urls=base_urls)
-    if len(urls) == 1 or len(obs_sequence) <= 1:
-        return [
-            rerender_rgbs_in_blender(
-                obs,
-                render_obs_key=render_obs_key,
-                scenario_path=scenario_path,
-                base_urls=urls,
-                camera_names=camera_names,
-                url_index=index,
-            )
-            for index, obs in enumerate(obs_sequence)
-        ]
-
-    worker_count = max_workers or min(len(urls), len(obs_sequence))
-    results: list[dict[str, Any] | None] = [None] * len(obs_sequence)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
-        future_to_index = {
-            pool.submit(
-                rerender_rgbs_in_blender,
-                obs,
-                render_obs_key=render_obs_key,
-                scenario_path=scenario_path,
-                base_urls=urls,
-                camera_names=camera_names,
-                url_index=index,
-            ): index
-            for index, obs in enumerate(obs_sequence)
-        }
-        for future in concurrent.futures.as_completed(future_to_index):
-            index = future_to_index[future]
-            results[index] = future.result()
-    return [result for result in results if result is not None]
-
-
 @dataclass
 class AllegroRunnerCfg(BaseRunnerCfg):
     env_name: Literal["allegro"]
 
-    hydra_cfg_path: str = str(
-        NEURAL_JACOBIAN_DIR / "allegro" / "config" / "example_relative_yaw90.yaml"
-    )
-    drake_scenario_path: str = str(
-        NEURAL_JACOBIAN_DIR / "scenarios" / "allegro_hand_and_box_camera.scenario.yaml"
-    )
-    blender_scenario_path: str = str(
-        NEURAL_JACOBIAN_DIR
-        / "scenarios"
-        / "allegro_hand_and_box_camera_blender.scenario.yaml"
-    )
+    # The environment's modules, and its env config file per turn direction (see the
+    # module docstring). None reads VERA_ALLEGRO_ENV_MODULES and VERA_ALLEGRO_ENV_CONFIGS,
+    # and without them uses the environment package. run() uses the config of `direction`.
+    env_modules: list[str] | None = None
+    env_configs: dict[str, str] | None = None
+    direction: str = "clockwise"
+    # A scenario file that replaces the env config's scenario; None keeps it.
+    drake_scenario_path: str | None = None
+    # The training RGB was rendered in Blender. With a Blender server URL set, the
+    # policy's views are re-rendered from each observation's plant state, with the
+    # Blender variant of the scenario (a file) and the environment's renderer
+    # ("module:attribute"). None uses the environment package's; other modules have no
+    # default. Without a URL the policy sees the env scenario's own renderer. Results
+    # record which.
+    blender_scenario_path: str | None = None
+    blender_renderer: str | None = None
     use_blender_rgb: bool = True
     render_obs_key: RenderObsKey | None = None
     render_size: int = _DEFAULT_ALLEGRO_RENDER_SIZE
-    blender_base_url: str = "http://127.0.0.1:8000"
+    blender_base_url: str | None = None
     blender_base_urls: list[str] | None = None
     scale_blender_scenario_to_render_size: bool = False
     scaled_blender_scenario_output_dir: str | None = None
@@ -706,7 +337,7 @@ class AllegroRunnerCfg(BaseRunnerCfg):
     save_rrd: bool = True
     video_fps: int = 10
 
-    visualize: bool = True
+    visualize: bool = False
     add_logger: bool = False
 
     # The motion policy emits joint-space deltas; the runner integrates them
@@ -714,7 +345,7 @@ class AllegroRunnerCfg(BaseRunnerCfg):
     # targets. The live observed state is still exposed to the policy.
     action_mode: Literal["velocity", "absolute"] = "velocity"
     dt: float = 0.1
-    log_step_debug: bool = True
+    log_step_debug: bool = False
     q_a_ref_update_every: int = 1
     q_a_ref_obs_alpha: float = 0.2
     q_a_ref_target_alpha: float = 1.0
@@ -723,12 +354,14 @@ class AllegroRunnerCfg(BaseRunnerCfg):
     q_initial: list[float] | None = None
     q_u_goal: list[float] | None = None
 
-    # Override env.goal_threshold from the loaded hydra cfg. None = leave as-is.
-    # Distance metric is 0.5*angular_rad + 0.5*translation_m, so 0.06 ≈ 6.9°
-    # for a pure-rotation goal (very strict). Loosen for paper SR if needed.
+    # Replaces env.goal_threshold of the env config. Success is 0.5 x rotation
+    # error (rad) + 0.5 x position error (m) below it; the threshold used is
+    # reported with every result.
     env_goal_threshold: float | None = None
 
     def resolved_blender_base_urls(self) -> list[str]:
+        if not (self.blender_base_url or self.blender_base_urls):
+            return []
         return _normalize_base_urls(
             base_url=self.blender_base_url,
             base_urls=self.blender_base_urls,
@@ -757,6 +390,31 @@ def _normalize_obs_for_policy(
     return out
 
 
+def _end_reason(info: dict[str, Any], *, truncated: bool, horizon_reached: bool) -> str:
+    if info.get("has_reached_goal", False):
+        return "goal"
+    if not info.get("q_u_within_bounds", True):
+        return "out_of_bounds"
+    if truncated and not horizon_reached:
+        # DrakeGymEnv truncates an episode when the simulator raises.
+        return "sim_error"
+    return "timeout"
+
+
+def _with_final_observations(
+    obs: dict[str, np.ndarray], info: dict[str, Any]
+) -> dict[str, np.ndarray]:
+    """Batched obs with each env that just finished showing its last observation."""
+    finished = info.get("_final_observation")
+    if finished is None or not np.any(finished):
+        return obs
+    out = {key: np.array(value, copy=True) for key, value in obs.items()}
+    for index in np.flatnonzero(finished):
+        for key, value in info["final_observation"][index].items():
+            out[key][index] = value
+    return out
+
+
 class AllegroImageWrapper(gym.Env):
     def __init__(
         self,
@@ -764,7 +422,8 @@ class AllegroImageWrapper(gym.Env):
         *,
         shape_meta: dict[str, Any],
         render_obs_key: RenderObsKey,
-        blender_scenario_path: Path,
+        blender_scenario_path: Path | None,
+        blender_renderer: str | None = None,
         use_blender_rgb: bool = True,
         render_size: int = _DEFAULT_ALLEGRO_RENDER_SIZE,
         blender_base_url: str | None = None,
@@ -775,6 +434,7 @@ class AllegroImageWrapper(gym.Env):
         self.shape_meta = shape_meta
         self.render_obs_key = render_obs_key
         self.blender_scenario_path = blender_scenario_path
+        self.blender_renderer = blender_renderer
         self.use_blender_rgb = use_blender_rgb
         self.render_size = int(render_size)
         self.blender_base_url = blender_base_url
@@ -817,6 +477,7 @@ class AllegroImageWrapper(gym.Env):
                 raw_obs,
                 render_obs_key=self.render_obs_key,
                 scenario_path=self.blender_scenario_path,
+                renderer=self.blender_renderer,
                 base_url=self.blender_base_url,
                 base_urls=self.blender_base_urls,
                 url_index=self._next_render_url_index(),
@@ -892,13 +553,6 @@ class AllegroRunner(BaseRunner):
         if device is None:
             device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         super().__init__(cfg, device)
-
-    def _step_debug_enabled(self) -> bool:
-        return bool(getattr(self.cfg, "log_step_debug", True))
-
-    def _step_debug_write(self, message: str) -> None:
-        if self._step_debug_enabled():
-            tqdm.tqdm.write(message)
 
     @staticmethod
     def _flatten_info_values(value: Any) -> list[Any]:
@@ -1012,19 +666,9 @@ class AllegroRunner(BaseRunner):
             if values
         }
 
-    @staticmethod
-    def _sanitize_run_tag(tag: str) -> str:
-        safe = []
-        for ch in tag.strip():
-            if ch.isalnum() or ch in ("-", "_", "."):
-                safe.append(ch)
-            else:
-                safe.append("_")
-        return "".join(safe).strip("._-") or "run"
-
     def _resolved_q_cameras(self) -> dict[str, np.ndarray]:
         if self.cfg.q_cameras is None:
-            return get_default_q_cameras()
+            return self._env.get_default_q_cameras()
         return {
             key: np.asarray(value, dtype=np.float64)
             for key, value in self.cfg.q_cameras.items()
@@ -1051,32 +695,90 @@ class AllegroRunner(BaseRunner):
         action_shape = list(getattr(action_space, "shape", ()))
         return {"obs": obs_shapes, "action": {"shape": action_shape}}
 
-    def setup_env(self):
-        if_docker_then_check_display_and_x_server()
-        register_resolvers()
+    def _load_env_cfg(self, direction: str):
+        if direction not in self.env_configs:
+            raise KeyError(
+                f"No env config for direction {direction!r} (have {sorted(self.env_configs)}). "
+                f"Pass the environment's config for it: AllegroRunnerCfg.env_configs="
+                f"{{{direction!r}: PATH}}, --env-config PATH of vera.eval.allegro, or "
+                f"{ENV_CONFIGS_VARIABLE}={direction}=PATH; {_SEE_DOCS}."
+            )
+        env_cfg = self._env.load_hydra_cfg(
+            path=_existing_file(self.env_configs[direction], f"env config for {direction}")
+        )
+        env_cfg.env.visualize = bool(self.cfg.visualize)
+        env_cfg.env.add_logger = bool(self.cfg.add_logger)
+        if self.cfg.drake_scenario_path is not None:
+            env_cfg.env.env_scenario_path = str(
+                _existing_file(self.cfg.drake_scenario_path, "drake_scenario_path")
+            )
+        if self.cfg.env_n_action_steps is not None:
+            env_cfg.env.n_action_steps = int(self.cfg.env_n_action_steps)
+        if self.cfg.env_n_obs_steps is not None:
+            env_cfg.env.n_obs_steps = int(self.cfg.env_n_obs_steps)
+        if self.cfg.env_goal_threshold is not None:
+            env_cfg.env.goal_threshold = float(self.cfg.env_goal_threshold)
+        return env_cfg
 
-        self.base_blender_scenario_path = Path(self.cfg.blender_scenario_path).resolve()
-        self.effective_blender_scenario_path = maybe_make_scaled_camera_scenario(
-            base_path=self.base_blender_scenario_path,
-            target_width=int(self.cfg.render_size),
-            target_height=int(self.cfg.render_size),
-            enabled=bool(self.cfg.scale_blender_scenario_to_render_size),
-            output_dir=self.cfg.scaled_blender_scenario_output_dir,
-            scenario_label="blender",
+    def _make_image_env(self, env_cfg) -> "AllegroImageWrapper":
+        return AllegroImageWrapper(
+            self._env.make_env(env_cfg),
+            shape_meta=self.shape_meta,
+            render_obs_key=self.render_obs_key,
+            blender_scenario_path=self.effective_blender_scenario_path,
+            blender_renderer=self.blender_renderer,
+            use_blender_rgb=self.use_blender_rgb,
+            render_size=int(self.cfg.render_size),
+            blender_base_urls=self.blender_base_urls,
         )
 
-        base_cfg = load_hydra_cfg(path=Path(self.cfg.hydra_cfg_path))
-        base_cfg.env.visualize = bool(self.cfg.visualize)
-        base_cfg.env.add_logger = bool(self.cfg.add_logger)
-        base_cfg.env.env_scenario_path = str(Path(self.cfg.drake_scenario_path))
-        if self.cfg.env_n_action_steps is not None:
-            base_cfg.env.n_action_steps = int(self.cfg.env_n_action_steps)
-        if self.cfg.env_n_obs_steps is not None:
-            base_cfg.env.n_obs_steps = int(self.cfg.env_n_obs_steps)
-        if self.cfg.env_goal_threshold is not None:
-            base_cfg.env.goal_threshold = float(self.cfg.env_goal_threshold)
+    def setup_env(self):
+        env_modules = _env_module_names(self.cfg.env_modules)
+        self._env = _env_functions(env_modules)
+        # The environment package's files are the defaults only for its own modules.
+        packaged = env_modules == list(DEFAULT_ENV_MODULES)
+        self.env_configs = {
+            **(_packaged_env_configs() if packaged else {}),
+            **_env_configs(self.cfg.env_configs),
+        }
+        # Without a display the environment's camera renderer aborts the process
+        # instead of raising.
+        if not os.environ.get("DISPLAY"):
+            raise RuntimeError(
+                "The Allegro environment's cameras need an X display; run under "
+                "xvfb-run (docs/ALLEGRO.md)."
+            )
+        self._env.register_resolvers()
 
-        prototype_env = make_env(base_cfg)
+        self.blender_base_urls = self.cfg.resolved_blender_base_urls()
+        self.use_blender_rgb = bool(self.cfg.use_blender_rgb and self.blender_base_urls)
+        self.effective_blender_scenario_path = None
+        self.blender_renderer = None
+        if self.use_blender_rgb:
+            blender_scenario_path = self.cfg.blender_scenario_path or (
+                _packaged_file(DEFAULT_BLENDER_SCENARIO_FILE) if packaged else None
+            )
+            self.blender_renderer = self.cfg.blender_renderer or (
+                DEFAULT_BLENDER_RENDERER if packaged else None
+            )
+            if not (blender_scenario_path and self.blender_renderer):
+                raise ValueError(
+                    "Blender re-rendering needs blender_scenario_path (the Blender variant of "
+                    "the environment's scenario) and blender_renderer (the environment's "
+                    f"renderer of recorded plant states, as 'module:attribute'); {_SEE_DOCS}."
+                )
+            self.effective_blender_scenario_path = maybe_make_scaled_camera_scenario(
+                base_path=_existing_file(blender_scenario_path, "blender_scenario_path"),
+                target_width=int(self.cfg.render_size),
+                target_height=int(self.cfg.render_size),
+                enabled=bool(self.cfg.scale_blender_scenario_to_render_size),
+                output_dir=self.cfg.scaled_blender_scenario_output_dir,
+                scenario_label="blender",
+            )
+
+        base_cfg = self._load_env_cfg(self.cfg.direction)
+
+        prototype_env = self._env.make_env(base_cfg)
         try:
             sample_obs_list, _ = prototype_env.reset(
                 q_cameras=self._resolved_q_cameras(),
@@ -1098,14 +800,17 @@ class AllegroRunner(BaseRunner):
                 sample_obs,
                 action_space=prototype_env.action_space,
             )
-            q_sim = getattr(prototype_env, "q_sim", None)
-            if q_sim is None:
-                raise AttributeError("Allegro prototype env is missing `q_sim`.")
-            self.q_a_indices = np.asarray(
-                q_sim.get_q_a_indices_into_q(),
-                dtype=np.int64,
+            codec = prototype_env.env.codec
+            self.q_a_indices = np.asarray(codec.q_a_indices, dtype=np.int64)
+            self.q_u_indices = np.asarray(codec.q_u_indices, dtype=np.int64)
+            self.rgb_renderer = (
+                "blender"
+                if self.use_blender_rgb
+                else _renderer_name(prototype_env.unwrapped.scenario)
             )
+            self.goal_threshold = float(prototype_env.ops.env_goal_threshold)
             action_space = prototype_env.action_space
+            self.single_action_shape = tuple(action_space.shape)
             action_low = np.asarray(getattr(action_space, "low"), dtype=np.float32)
             action_high = np.asarray(getattr(action_space, "high"), dtype=np.float32)
             self.q_a_lower_limits = np.asarray(action_low[0], dtype=np.float32)
@@ -1138,21 +843,14 @@ class AllegroRunner(BaseRunner):
             for key, spec in self.shape_meta["obs"].items()
             if spec.get("type") == "rgb"
         ]
-        self.blender_base_urls = self.cfg.resolved_blender_base_urls()
+        self.policy_view_keys = _camera_names_from_render_obs_key(
+            self.render_obs_key,
+            available_camera_names=self.camera_names,
+        )
         self.env_cfg = base_cfg
 
         def env_fn():
-            env_cfg = copy.deepcopy(base_cfg)
-            raw_env = make_env(env_cfg)
-            wrapped = AllegroImageWrapper(
-                raw_env,
-                shape_meta=self.shape_meta,
-                render_obs_key=self.render_obs_key,
-                blender_scenario_path=self.effective_blender_scenario_path,
-                use_blender_rgb=bool(self.cfg.use_blender_rgb),
-                render_size=int(self.cfg.render_size),
-                blender_base_urls=self.blender_base_urls,
-            )
+            wrapped = self._make_image_env(copy.deepcopy(base_cfg))
             wrapped = gym.wrappers.PassiveEnvChecker(wrapped)
             wrapped = gym.wrappers.OrderEnforcing(wrapped)
             wrapped = gym.wrappers.TimeLimit(
@@ -1164,11 +862,14 @@ class AllegroRunner(BaseRunner):
         num_envs = max(1, int(self.cfg.num_envs))
         self.env = gym.vector.SyncVectorEnv([env_fn for _ in range(num_envs)])
         self._num_envs = num_envs
+        self._episode_envs: dict[str, AllegroImageWrapper] = {}
 
     def close(self) -> None:
         close_fn = getattr(getattr(self, "env", None), "close", None)
         if callable(close_fn):
             close_fn()
+        for env in getattr(self, "_episode_envs", {}).values():
+            env.close()
 
     def _policy_rgb_from_obs(self, obs: dict[str, Any]) -> np.ndarray:
         return _resolve_render_obs(
@@ -1188,21 +889,23 @@ class AllegroRunner(BaseRunner):
         self,
         obs: dict[str, Any],
     ) -> tuple[list[str], list[int], str]:
+        # Views are named by camera, like the Allegro server's control views.
+        view_keys = list(self.policy_view_keys)
         if isinstance(self.render_obs_key, str):
             key = self.render_obs_key
             if key not in obs:
                 raise KeyError(f"Render observation key not found: {key}")
-            return [key], [self._frame_width(obs[key])], key
+            return view_keys, [self._frame_width(obs[key])], view_keys[0]
 
-        view_keys = list(self.render_obs_key)
-        if not view_keys:
+        render_keys = list(self.render_obs_key)
+        if not render_keys:
             raise ValueError("render_obs_key list must contain at least one key")
-        for key in view_keys:
+        for key in render_keys:
             if key not in obs:
                 raise KeyError(
                     f"Render observation key not found for multiview path: {key}"
                 )
-        view_widths = [self._frame_width(obs[key]) for key in view_keys]
+        view_widths = [self._frame_width(obs[key]) for key in render_keys]
         return view_keys, view_widths, "|".join(view_keys)
 
     @staticmethod
@@ -1425,16 +1128,175 @@ class AllegroRunner(BaseRunner):
             options["q_u_goal"] = np.asarray(self.cfg.q_u_goal, dtype=np.float64)
         return options
 
+    def _policy_step(
+        self,
+        policy: BasePolicy,
+        obs: dict[str, Any],
+        q_a_ref: np.ndarray,
+        *,
+        step_index: int,
+        n_envs: int,
+    ) -> tuple[np.ndarray, np.ndarray, PolicyOutput, float]:
+        policy_obs = self._policy_state_observation(obs, step_index=step_index)
+        if self.cfg.action_mode != "absolute":
+            q_a_ref = self._update_q_a_reference_from_observation(
+                q_a_ref,
+                self._current_q_a_from_obs(obs),
+                step_index=step_index,
+            )
+        policy_t0 = time.perf_counter()
+        policy_out: PolicyOutput = policy.predict_action(policy_obs)
+        policy_inference_s = time.perf_counter() - policy_t0
+        action = np.asarray(policy_out.action, dtype=np.float32)
+        target_single_shape = self.single_action_shape
+        if len(target_single_shape) == 2:
+            chunk_len, action_dim = target_single_shape
+            if action.ndim == 1:
+                action = action[None, :]
+            if action.ndim != 2 or action.shape[-1] != action_dim:
+                raise ValueError(
+                    "Policy action shape is incompatible with chunked Allegro action space: "
+                    f"got {action.shape}, expected batch x {action_dim}"
+                )
+            if action.shape[0] != n_envs:
+                if action.shape[0] == 1 and n_envs > 1:
+                    action = np.repeat(action, repeats=n_envs, axis=0)
+                else:
+                    raise ValueError(
+                        f"Expected action batch {n_envs}, got shape {action.shape}"
+                    )
+
+        else:
+            target_action_ndim = len(target_single_shape)
+            if action.ndim == target_action_ndim:
+                action = np.expand_dims(action, axis=0)
+            if action.shape[0] != n_envs:
+                if action.shape[0] == 1 and n_envs > 1:
+                    action = np.repeat(action, repeats=n_envs, axis=0)
+                else:
+                    raise ValueError(
+                        f"Expected action batch {n_envs}, got shape {action.shape}"
+                    )
+        action = self._policy_action_to_env_target(action, q_a_ref=q_a_ref)
+        if self.cfg.action_mode != "absolute":
+            q_a_ref = self._update_q_a_reference_from_target(q_a_ref, action)
+        if len(target_single_shape) == 2:
+            # Convert the policy's delta command into one absolute joint
+            # target, then repeat it across the env chunk.
+            action = np.repeat(action[:, None, :], repeats=chunk_len, axis=1)
+        return action, q_a_ref, policy_out, policy_inference_s
+
+    def _episode_env(self, direction: str) -> AllegroImageWrapper:
+        if direction not in self._episode_envs:
+            self._episode_envs[direction] = self._make_image_env(
+                self._load_env_cfg(direction)
+            )
+        return self._episode_envs[direction]
+
+    def run_episode(
+        self,
+        policy: BasePolicy,
+        seed: int,
+        horizon: int,
+        direction: str,
+        sampler_seed: int | None = None,
+    ) -> dict[str, Any]:
+        """Run one episode from the env reset seeded with `seed`.
+
+        Returns seed, success, first_success_step, end_reason, steps, seconds,
+        start, goal, goal_threshold and rgb_renderer. Success is the env's
+        has_reached_goal flag when the episode first ends; end_reason is
+        "goal", "out_of_bounds", "timeout" (still running after `horizon` env
+        steps) or "sim_error" (the simulator failed). steps and
+        first_success_step count env steps. start holds the sampled hand
+        joints (q_a) and cube pose (q_u: quaternion wxyz, then xyz), goal the
+        cube's goal pose. `sampler_seed` is passed to policy.reset; RemotePolicy
+        sends it to the server, which seeds its sampler with it.
+        """
+        env = self._episode_env(direction)
+        t0 = time.perf_counter()
+        obs, _ = env.reset(seed=int(seed), options=self._default_reset_options())
+        q = np.asarray(env.latest_raw_obs["q"], dtype=np.float64)
+        start = {
+            "q_a": q[self.q_a_indices].tolist(),
+            "q_u": q[self.q_u_indices].tolist(),
+        }
+        goal = {
+            "q_u": np.asarray(env.latest_raw_obs["q_u_goal"], dtype=np.float64).tolist()
+        }
+        if sampler_seed is None:
+            policy.reset()
+        else:
+            policy.reset(sampler_seed=sampler_seed)
+        q_a_ref = self._clip_q_a_targets(self._current_q_a_from_obs(obs).copy())
+
+        horizon = int(horizon)
+        steps = 0
+        success = False
+        end_reason = "timeout"
+        step_index = 0
+        while steps < horizon:
+            action, q_a_ref, _, _ = self._policy_step(
+                policy, obs, q_a_ref, step_index=step_index, n_envs=1
+            )
+            for _ in range(max(1, int(self.cfg.n_repeat))):
+                obs, reward, terminated, truncated, info = env.step(action[0])
+                steps += 1
+                if terminated or truncated or steps >= horizon:
+                    break
+            self._step_debug_write(
+                "[AllegroRunner] "
+                + self._rollout_status_line(
+                    step_index=step_index,
+                    reward=reward,
+                    terminated=terminated,
+                    truncated=truncated,
+                    info=info,
+                )
+            )
+            policy.observe_rollout_feedback(
+                self._policy_state_observation(obs, step_index=step_index + 1)
+            )
+            step_index += 1
+            if terminated or truncated:
+                success = bool(info.get("has_reached_goal", False))
+                end_reason = _end_reason(
+                    info, truncated=bool(truncated), horizon_reached=False
+                )
+                break
+
+        return {
+            "seed": int(seed),
+            "success": success,
+            "first_success_step": steps if success else None,
+            "end_reason": end_reason,
+            "steps": steps,
+            "seconds": time.perf_counter() - t0,
+            "start": start,
+            "goal": goal,
+            "goal_threshold": float(env.env.ops.env_goal_threshold),
+            "rgb_renderer": self.rgb_renderer,
+        }
+
     def run(
         self,
         policy: BasePolicy,
         options=None,
         run_tag: str | None = None,
-        post_reset_callback: Callable[[dict[str, Any], Any, dict[str, Any]], Any]
-        | None = None,
+        seeds: list[int] | None = None,
     ):
+        """Roll out one episode per env, from resets seeded with `seeds`.
+
+        `seeds` defaults to cfg.seed + env index. An env's success is its
+        has_reached_goal flag when its episode first ends; the vector env
+        then resets that env, and its later steps are not counted.
+        """
         n_envs = int(self._num_envs)
-        seeds = [int(self.cfg.seed) + idx for idx in range(n_envs)]
+        if seeds is None:
+            seeds = [int(self.cfg.seed) + idx for idx in range(n_envs)]
+        seeds = [int(seed) for seed in seeds]
+        if len(seeds) != n_envs:
+            raise ValueError(f"Expected {n_envs} seeds, got {len(seeds)}")
         reset_options = self._default_reset_options()
         if options:
             reset_options.update(options)
@@ -1443,24 +1305,16 @@ class AllegroRunner(BaseRunner):
             seed=seeds if n_envs > 1 else seeds[0],
             options=reset_options,
         )
-        if callable(post_reset_callback):
-            callback_result = post_reset_callback(obs, info, reset_options)
-            if isinstance(callback_result, tuple):
-                if len(callback_result) != 2:
-                    raise ValueError(
-                        "post_reset_callback must return either obs or (obs, info)."
-                    )
-                obs, info = callback_result
-            elif callback_result is not None:
-                obs = callback_result
         del info
         policy.reset()
         q_a_ref = self._clip_q_a_targets(self._current_q_a_from_obs(obs).copy())
 
         max_steps = int(self.cfg.max_episode_steps)
-        episode_rewards = np.zeros(n_envs, dtype=np.float32)
-        max_rewards = np.full(n_envs, -np.inf, dtype=np.float32)
-        done_flags = np.zeros(n_envs, dtype=bool)
+        episode_steps = np.zeros(n_envs, dtype=np.int64)
+        finished = np.zeros(n_envs, dtype=bool)
+        successes = np.zeros(n_envs, dtype=bool)
+        end_reasons: list[str | None] = [None] * n_envs
+        first_success_steps: list[int | None] = [None] * n_envs
         last_reward: np.ndarray | None = None
         last_terminated: np.ndarray | None = None
         last_truncated: np.ndarray | None = None
@@ -1492,7 +1346,7 @@ class AllegroRunner(BaseRunner):
 
         ran = tqdm.trange(max_steps, desc="[AllegroRunner] Rollout")
         for step_index in ran:
-            if np.all(done_flags):
+            if np.all(finished):
                 print(
                     cyan(
                         "[AllegroRunner] All envs done, stopping rollout. "
@@ -1507,57 +1361,32 @@ class AllegroRunner(BaseRunner):
                 )
                 break
 
-            policy_obs = self._policy_state_observation(obs, step_index=step_index)
-            if self.cfg.action_mode != "absolute":
-                q_a_ref = self._update_q_a_reference_from_observation(
-                    q_a_ref,
-                    self._current_q_a_from_obs(obs),
-                    step_index=step_index,
-                )
-            policy_t0 = time.perf_counter()
-            policy_out: PolicyOutput = policy.predict_action(policy_obs)
-            policy_inference_s = time.perf_counter() - policy_t0
+            action, q_a_ref, policy_out, policy_inference_s = self._policy_step(
+                policy, obs, q_a_ref, step_index=step_index, n_envs=n_envs
+            )
             timing_history["policy_inference_s"].append(float(policy_inference_s))
-            action = np.asarray(policy_out.action, dtype=np.float32)
-            target_single_shape = tuple(self.env.single_action_space.shape)
-            if len(target_single_shape) == 2:
-                chunk_len, action_dim = target_single_shape
-                if action.ndim == 1:
-                    action = action[None, :]
-                if action.ndim != 2 or action.shape[-1] != action_dim:
-                    raise ValueError(
-                        "Policy action shape is incompatible with chunked Allegro action space: "
-                        f"got {action.shape}, expected batch x {action_dim}"
-                    )
-                if action.shape[0] != n_envs:
-                    if action.shape[0] == 1 and n_envs > 1:
-                        action = np.repeat(action, repeats=n_envs, axis=0)
-                    else:
-                        raise ValueError(
-                            f"Expected action batch {n_envs}, got shape {action.shape}"
-                        )
-
-            else:
-                target_action_ndim = len(target_single_shape)
-                if action.ndim == target_action_ndim:
-                    action = np.expand_dims(action, axis=0)
-                if action.shape[0] != n_envs:
-                    if action.shape[0] == 1 and n_envs > 1:
-                        action = np.repeat(action, repeats=n_envs, axis=0)
-                    else:
-                        raise ValueError(
-                            f"Expected action batch {n_envs}, got shape {action.shape}"
-                        )
-            action = self._policy_action_to_env_target(action, q_a_ref=q_a_ref)
-            if self.cfg.action_mode != "absolute":
-                q_a_ref = self._update_q_a_reference_from_target(q_a_ref, action)
-            if len(target_single_shape) == 2:
-                # Like `iiwa_runner`, convert the policy's delta command into one
-                # absolute joint target, then repeat it across the env chunk.
-                action = np.repeat(action[:, None, :], repeats=chunk_len, axis=1)
 
             for _ in range(max(1, int(self.cfg.n_repeat))):
                 obs, reward, terminated, truncated, info = self.env.step(action)
+                terminated = np.asarray(terminated, dtype=bool)
+                truncated = np.asarray(truncated, dtype=bool)
+                for index in np.flatnonzero(~finished):
+                    episode_steps[index] += 1
+                    if not (terminated[index] or truncated[index]):
+                        continue
+                    # SyncVectorEnv resets a finished env in the same step and
+                    # keeps the info of its last step in final_info.
+                    step_info = info["final_info"][index]
+                    finished[index] = True
+                    successes[index] = bool(step_info.get("has_reached_goal", False))
+                    end_reasons[index] = _end_reason(
+                        step_info,
+                        truncated=bool(truncated[index]),
+                        horizon_reached=bool(episode_steps[index] >= max_steps),
+                    )
+                    if successes[index]:
+                        first_success_steps[index] = int(episode_steps[index])
+                obs = _with_final_observations(obs, info)
             env_timing_summary = self._latest_env_timing_summary()
             for key in timing_history:
                 if key == "policy_inference_s":
@@ -1565,18 +1394,11 @@ class AllegroRunner(BaseRunner):
                 timing_history[key].append(float(env_timing_summary.get(key, np.nan)))
 
             reward = np.asarray(reward, dtype=np.float32)
-            terminated = np.asarray(terminated, dtype=bool)
-            truncated = np.asarray(truncated, dtype=bool)
-            done = np.logical_or(terminated, truncated)
             last_reward = reward.copy()
             last_terminated = terminated.copy()
             last_truncated = truncated.copy()
             last_info = info
             last_step_index = step_index
-
-            episode_rewards[~done_flags] += reward[~done_flags]
-            max_rewards = np.maximum(max_rewards, reward)
-            done_flags = np.logical_or(done_flags, done)
 
             videos["obs"].append(self._policy_rgb_from_obs(obs))
             if policy_out.info is not None and "policy_vis" in policy_out.info:
@@ -1677,6 +1499,12 @@ class AllegroRunner(BaseRunner):
                         "render_obs_key": self.render_obs_key,
                         "view_metadata": self._policy_view_metadata(obs),
                         "num_envs": n_envs,
+                        "seeds": seeds,
+                        "env_successes": successes.tolist(),
+                        "end_reasons": end_reasons,
+                        "episode_steps": episode_steps.tolist(),
+                        "goal_threshold": self.goal_threshold,
+                        "rgb_renderer": self.rgb_renderer,
                     },
                     f,
                     indent=2,
@@ -1691,111 +1519,25 @@ class AllegroRunner(BaseRunner):
         timing_summary = {
             key: float(np.nanmean(values))
             for key, values in timing_history.items()
-            if values
+            if not np.all(np.isnan(values))
         }
         return {
-            "demo_returns": episode_rewards,
-            "train_returns": episode_rewards,
-            "eval_returns": np.array([], dtype=np.float32),
+            "seeds": seeds,
+            "env_successes": successes.copy(),
+            "end_reasons": end_reasons,
+            "first_success_steps": first_success_steps,
+            "episode_steps": episode_steps.copy(),
+            "goal_threshold": self.goal_threshold,
             "videos": videos,
             "all_videos": all_videos,
-            "max_rewards": max_rewards,
-            "max_reward_mean": float(np.mean(max_rewards)),
-            "env_successes": done_flags.copy(),
-            "relaxed_successes": done_flags.copy(),
             "last_step_index": last_step_index,
             "last_terminated": last_terminated,
             "last_truncated": last_truncated,
             "last_info": last_info,
             "timing_history": timing_history,
             "timing_summary": timing_summary,
+            "rgb_renderer": self.rgb_renderer,
             "save_dir": str(save_dir),
             "demo_keys": [run_key],
         }
 
-
-def format_run_results(results: dict):
-    """Convert raw Allegro rollout results into a display-ready wrapper."""
-    return RunResults.from_raw(results)
-
-
-@dataclass
-class RunResults:
-    metrics: dict[str, Any]
-    videos: dict[str, np.ndarray]
-    save_dir: str | None
-
-    @classmethod
-    def from_raw(cls, results: dict) -> "RunResults":
-        raw_videos = results.get("videos", {})
-        videos: dict[str, np.ndarray] = {}
-        for key, frames in raw_videos.items():
-            stacked = _stack_video_frames(frames)
-            if stacked is not None:
-                videos[key] = stacked
-
-        metrics = {
-            "train_returns": results.get("train_returns"),
-            "eval_returns": results.get("eval_returns"),
-            "max_rewards": results.get("max_rewards"),
-            "max_reward_mean": results.get("max_reward_mean"),
-        }
-        return cls(
-            metrics=metrics,
-            videos=videos,
-            save_dir=results.get("save_dir"),
-        )
-
-    def show(
-        self,
-        fps: int = 5,
-        height: int = 252,
-        video_keys: list[str] | None = None,
-    ) -> None:
-        print("─── Metrics ───")
-        for key, value in self.metrics.items():
-            if value is not None:
-                print(f"  {key}: {value}")
-        if self.save_dir:
-            print(f"  save_dir: {self.save_dir}")
-
-        keys = video_keys or list(self.videos.keys())
-        for key in keys:
-            if key not in self.videos:
-                continue
-            print(f"\n─── {key} ───")
-            media.show_videos(self.videos[key], fps=fps, height=height)
-
-
-def _stack_video_frames(frames: list[np.ndarray]) -> np.ndarray | None:
-    if not frames:
-        return None
-    normalized_frames: list[np.ndarray] = []
-    for frame in frames:
-        frame_np = np.asarray(frame)
-        if frame_np.ndim == 3:
-            frame_np = frame_np[None, ...]
-        elif frame_np.ndim != 4:
-            raise ValueError(
-                "Expected video frames with shape (H, W, C) or (N, H, W, C), "
-                f"got {frame_np.shape}"
-            )
-        normalized_frames.append(frame_np)
-
-    target_h = max(frame.shape[1] for frame in normalized_frames)
-    target_w = max(frame.shape[2] for frame in normalized_frames)
-    n_envs = normalized_frames[0].shape[0]
-    n_channels = normalized_frames[0].shape[3]
-    dtype = normalized_frames[0].dtype
-
-    out = np.zeros(
-        (n_envs, len(frames), target_h, target_w, n_channels),
-        dtype=dtype,
-    )
-    for timestep, frame in enumerate(normalized_frames):
-        height, width = frame.shape[1], frame.shape[2]
-        if height == target_h and width == target_w:
-            out[:, timestep] = frame
-        else:
-            out[:, timestep, :height, :width] = frame
-    return out

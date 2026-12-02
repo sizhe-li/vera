@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>vera viewer</title>
+<style>
+ html,body{margin:0;background:#0d0d0f;color:#d4d4d8;font-family:ui-monospace,Menlo,monospace;font-size:13px}
+ #params{padding:9px 14px;border-bottom:1px solid #222;letter-spacing:.2px;white-space:nowrap;overflow-x:auto}
+ #params b{color:#e8e8ea} #params .d{color:#6b7280} #params .g{color:#4b5563}
+ #params .v{color:#7aa2f7;font-weight:600}
+ .wrap{display:flex;justify-content:center;padding:10px 10px 4px}
+ img.main{height:34vh;width:auto;max-width:98vw;object-fit:contain;image-rendering:pixelated;background:#000;border:1px solid #222}
+ #bar{display:flex;align-items:center;gap:10px;justify-content:center;padding:6px 12px}
+ #bar button{background:#1a1a1e;color:#d4d4d8;border:1px solid #2a2a30;border-radius:5px;padding:3px 9px;cursor:pointer;font-family:inherit}
+ #bar button:hover{background:#26262c} #bar button.on{background:#1e3a8a;border-color:#3b82f6;color:#fff}
+ #seek{flex:0 1 420px} #posn{min-width:64px;text-align:right;color:#9ca3af}
+ .sec{padding:6px 14px 2px} .sec .lbl{color:#6b7280;font-size:11px;text-transform:uppercase;letter-spacing:.6px;margin-bottom:3px}
+ .sec img{max-width:98vw;image-rendering:pixelated;background:#000;border:1px solid #1c1c20}
+ .legend{margin-top:4px;color:#9ca3af;font-size:11px} .legend .b{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 4px 0 12px;vertical-align:-1px}
+ /* legend colors MUST match _DREAM_BORDER (vera/server/vis/render.py): context red, executed blue, lookahead green */
+ .legend .b.ctx{background:#f55050} .legend .b.exe{background:#5096ff} .legend .b.look{background:#46c878}
+ #dbar{display:flex;align-items:center;gap:8px;justify-content:center;padding:4px 12px;flex-wrap:wrap}
+ #dbar button{background:#1a1a1e;color:#d4d4d8;border:1px solid #2a2a30;border-radius:5px;padding:2px 8px;cursor:pointer;font-family:inherit;font-size:12px}
+ #dbar button:hover{background:#26262c} #dbar button.on{background:#1e3a8a;border-color:#3b82f6;color:#fff}
+ #dseek{flex:0 1 320px} #dsel{min-width:120px;text-align:center;color:#9ca3af} #dposn{min-width:88px;text-align:right;color:#9ca3af}
+ #perf{padding:6px 14px;border-bottom:1px solid #222;color:#9ca3af;font-size:12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;white-space:nowrap}
+ #perf b{color:#e8e8ea;font-weight:600} #perf .k{color:#6b7280} #perf .dot{color:#3a3a42}
+ #perf .ok{color:#34d399} #perf svg{vertical-align:middle}
+</style></head>
+<body>
+ <div id="params">vera viewer — connecting…</div>
+ <div id="perf">measuring inference…</div>
+ <div class="wrap"><img id="vis" class="main" src="/policy.mjpg" alt="current | dream+tracks | jacobian"/></div>
+ <div id="bar">
+   <button id="live" class="on">● LIVE</button>
+   <button id="prev">◀</button><button id="pp">▶</button><button id="next">▶▶</button>
+   <input type="range" id="seek" min="0" max="0" value="0"/>
+   <span id="posn">LIVE</span>
+ </div>
+ <div class="sec"><div class="lbl">dream rollout &mdash; per-chunk · context · executed · lookahead</div>
+   <div class="wrap"><img id="dream" class="main" alt="dream timeline"/></div>
+   <div id="dbar">
+     <button id="dfollow" class="on">● LATEST</button>
+     <button id="ddprev">◀ chunk</button><span id="dsel">–</span><button id="ddnext">chunk ▶</button>
+     <button id="dpp">▮▮</button>
+     <input type="range" id="dseek" min="0" max="0" value="0"/>
+     <span id="dposn">–</span>
+   </div>
+   <div class="legend"><span class="b ctx"></span>context<span class="b exe"></span>executed<span class="b look"></span>lookahead (not run)</div>
+ </div>
+<script>
+const $=function(i){return document.getElementById(i);};
+let live=true, playing=false, pos=0, total=1, loading=false;
+let dreams=[], dSelId=null, dPos=0, dPlaying=true, dLoading=false;  // dSelId=null => follow latest
+const vis=$('vis'), seek=$('seek');
+const BLANK='data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
+function fmt(v){return (v==null||v==='')?'–':v;}
+function sparkline(arr,w,h){ if(!arr||arr.length<2) return '';
+  const mn=Math.min.apply(null,arr), mx=Math.max.apply(null,arr), rng=(mx-mn)||1, n=arr.length;
+  let pts=''; for(let i=0;i<n;i++){ const x=(i/(n-1))*(w-3)+1.5; const y=h-1.5-((arr[i]-mn)/rng)*(h-3); pts+=x.toFixed(1)+','+y.toFixed(1)+' '; }
+  const ly=(h-1.5-((arr[n-1]-mn)/rng)*(h-3)).toFixed(1);
+  return '<svg width="'+w+'" height="'+h+'"><polyline points="'+pts.trim()+'" fill="none" stroke="#7aa2f7" stroke-width="1.4"/>'+
+    '<circle cx="'+(w-1.5)+'" cy="'+ly+'" r="2" fill="#7aa2f7"/></svg>'; }
+// onload-chained frame load: the play clock only advances once the previous frame has actually
+// loaded (see the interval below). Without this, a busy server (16B inference holds the vis lock)
+// returns frames slower than the clock ticks, so each src= cancels the prior in-flight load and the
+// image looks frozen while the counter races ahead. The `loading` latch fixes exactly that.
+vis.addEventListener('load',function(){ loading=false; });
+vis.addEventListener('error',function(){ loading=false; });
+function showFrame(p){ pos=Math.max(0,Math.min(total-1,p)); seek.value=pos;
+  $('posn').textContent=(pos+1)+'/'+total; loading=true;
+  vis.src='/policy_frame.jpg?pos='+pos+'&t='+Date.now(); }
+function killStream(){ if(String(vis.src).indexOf('policy.mjpg')>=0){ vis.src=BLANK; } }
+function setLive(on){ live=on; $('live').classList.toggle('on',on);
+  if(on){ playing=false; $('pp').textContent='▶'; $('posn').textContent='LIVE'; loading=false; vis.src='/policy.mjpg?'+Date.now(); }
+  else { killStream(); showFrame(pos); } }
+function seekTo(v){ setLive(false); showFrame(parseInt(v)); }
+seek.addEventListener('input',function(){ seekTo(seek.value); });
+seek.addEventListener('change',function(){ seekTo(seek.value); });   // click-on-track -> jump to frame
+$('prev').onclick=function(){ setLive(false); showFrame(pos-1); };
+$('next').onclick=function(){ setLive(false); showFrame(pos+1); };
+$('live').onclick=function(){ setLive(true); };
+document.addEventListener('keydown',function(e){
+  if(e.key==='ArrowLeft'){ setLive(false); showFrame(pos-1); e.preventDefault(); }
+  else if(e.key==='ArrowRight'){ setLive(false); showFrame(pos+1); e.preventDefault(); }
+  else if(e.key===' '){ $('pp').click(); e.preventDefault(); } });
+$('pp').onclick=function(){ playing=!playing; $('pp').textContent=playing?'▮▮':'▶'; if(playing){ setLive(false);} };
+setInterval(function(){ if(playing && !live && !loading){
+  if(pos>=total-1){ playing=false; $('pp').textContent='▶'; } else showFrame(pos+1); } },120);
+async function poll(){ try{
+  const s=await (await fetch('/stats.json',{cache:'no-store'})).json();
+  total=Math.max(1, s.video_len||1); seek.max=total-1;  /* seek indexes _video_frames, not infer-call count */
+  if(live){ seek.value=total-1; }
+  const m=s.metadata||{};
+  const tc=(m.teacache_thresh==null)?'off':m.teacache_thresh;
+  const hist=(s.infer_ms_history||[]).filter(function(x){return x>0;});
+  try{ if(hist.length){ const lastS=(s.last_infer_ms||hist[hist.length-1])/1000;
+    const avgS=hist.reduce(function(a,b){return a+b;},0)/hist.length/1000;
+    $('perf').innerHTML='<span class=k>infer</span> <b>'+lastS.toFixed(1)+'s</b>/chunk'+
+      ' <span class=dot>•</span> <span class=k>avg</span> '+avgS.toFixed(1)+'s'+
+      ' <span class=dot>•</span> '+(parseInt(fmt(m.action_horizon))/lastS).toFixed(2)+' env-steps/s'+
+      ' &nbsp;'+sparkline(hist.slice(-40),130,20)+'&nbsp;'+
+      ' <span class=dot>•</span> teacache '+tc+
+      ' <span class=k>·</span> '+fmt(m.sample_steps)+' steps'; } }catch(ep){ $('perf').textContent='perf unavailable'; }
+  try{ const dj=await (await fetch('/dream_rollouts.json',{cache:'no-store'})).json(); dreams=dj.dream_rollouts||[]; }catch(e2){}
+  $('params').innerHTML='<b>vera</b> · <span class=v>'+fmt(m.embodiment)+'</span> &nbsp; <span class=d>WAN</span> '+fmt(m.planner_model)+' · <span class=d>IDM</span> '+fmt(m.idm_model)+' &nbsp;|&nbsp; H='+fmt(m.action_horizon)+' · '+fmt(m.control_hz)+'Hz · '+fmt(m.action_space)+' · '+fmt(m.sample_steps)+' steps · teacache '+tc+' &nbsp; <span class=g>'+fmt(m.git)+'</span>';
+}catch(e){ $('params').textContent='waiting for server…'; } }
+setInterval(poll,1000); poll();
+// Dream rollout as a LOOPING VIDEO of the LATEST dream only (not a growing stack of stills): cycle
+// frame_pos 0..dreamLen-1 through context->executed->lookahead (role-colored border). onload-chained
+// like the main canvas so a busy server never leaves it frozen.
+// ---- dream rollout mini-player: per-chunk selector + scrub bar (its own play bar) ----
+// Each buffered dream (up to 8) is selectable by STABLE record_id (not deque index, which shifts as
+// new dreams arrive). dSelId=null follows the latest. Frame role (context/executed/lookahead) is
+// derived from the dream's own context_len/exec_horizon so the counter label matches the box border.
+const dreamImg=$('dream');
+dreamImg.addEventListener('load',function(){ dLoading=false; });
+dreamImg.addEventListener('error',function(){ dLoading=false; });
+function dIdx(){ if(dSelId!=null){ for(let i=0;i<dreams.length;i++){ if(dreams[i].record_id===dSelId) return i; } }
+  return dreams.length-1; }                     // follow latest (or selected rolled out of buffer)
+function dCur(){ const i=dIdx(); return (i>=0 && i<dreams.length)?dreams[i]:null; }
+function dShow(p){ const d=dCur(); if(!d) return; const tot=Math.max(1,d.total_len||1);
+  dPos=((p%tot)+tot)%tot; const sk=$('dseek'); sk.max=tot-1; sk.value=dPos;
+  const cl=d.context_len||0, eh=d.exec_horizon||0;
+  const role = dPos<cl ? 'context' : (dPos<cl+eh ? 'executed' : 'lookahead');
+  $('dposn').textContent=(dPos+1)+'/'+tot+' · '+role;
+  $('dsel').textContent='chunk '+(d.dream_index==null?'?':d.dream_index)+' ('+(dIdx()+1)+'/'+dreams.length+')';
+  dLoading=true; dreamImg.src='/dream_rollouts_frame.jpg?id='+d.record_id+'&pos='+dPos+'&t='+Date.now(); }
+function dFollow(on){ $('dfollow').classList.toggle('on',on); if(on){ dSelId=null; dPlaying=true; $('dpp').textContent='▮▮'; } }
+$('dfollow').onclick=function(){ dFollow(true); dShow(dPos); };
+$('ddprev').onclick=function(){ const i=dIdx(); if(i>0){ dSelId=dreams[i-1].record_id; $('dfollow').classList.remove('on'); dShow(0);} };
+$('ddnext').onclick=function(){ const i=dIdx(); if(i>=0 && i<dreams.length-1){ dSelId=dreams[i+1].record_id; $('dfollow').classList.remove('on'); dShow(0);} };
+$('dpp').onclick=function(){ dPlaying=!dPlaying; $('dpp').textContent=dPlaying?'▮▮':'▶'; };
+function dSeekEv(){ dPlaying=false; $('dpp').textContent='▶'; dShow(parseInt($('dseek').value)); }
+$('dseek').addEventListener('input',dSeekEv); $('dseek').addEventListener('change',dSeekEv);
+setInterval(function(){ if(dPlaying && !dLoading && dreams.length){ dShow(dPos+1); } },180);
+setInterval(function(){ if(live && vis.naturalWidth===0){ vis.src='/policy.mjpg?'+Date.now(); } },5000);
+</script>
+</body></html>

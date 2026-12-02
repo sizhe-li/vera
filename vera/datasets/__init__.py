@@ -5,7 +5,8 @@ One loader, two layouts:
   * ``VideoModelDataset`` -> ``[T, C, H, W*V]`` (WAN video model)
 
 Both compose the same ``vera.datasets.core`` primitives (fps-aware ``frame_sampler`` + view-layout
-``layout``), so their outputs are provably consistent (``tiled == cat(separate)``; see the parity test).
+``layout``), so the tiled canvas is the width concatenation of the separate views
+(``tests/test_datasets_core.py`` checks this).
 """
 
 from vera.datasets.base import DatasetConfig, UnifiedDataset

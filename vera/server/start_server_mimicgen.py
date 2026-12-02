@@ -1,57 +1,59 @@
-"""Build a MotionPolicyGripper policy for MIMICGEN (sim) — omni WAN planner + mimicgen Jacobian IDM.
+"""Build a MotionPolicyGripper policy for MimicGen (sim): a WAN planner and the MimicGen Jacobian IDM.
 
-Used to iterate the controller/client/server design in simulation before the real robot. The omni
-WAN (combined_4env) was trained with a unified 128x576 canvas; mimicgen contributes 2 views
-(agentview + wrist) = 256 wide, padded with black on the RIGHT to 576 (the policy/planner handles
-the pad internally). The mimicgen Jacobian (x21o0cwe, dpt_vggt_fusion_M_128) consumes the same 2
-views. Mirrors start_server_droid.build_policy but uses MotionPolicyGripper (gripper gating).
+The default planner is mimicgen-wan-1.3b, trained on MimicGen video with the two views (agentview
+and wrist, 128x128 each) side by side, 128x256. A planner trained on a wider canvas, such as the
+cross-embodiment omni-wan (576 wide), gets the two views padded with black on the right; the policy
+handles the pad. The IDM (the local checkpoint VERA_MIMICGEN_DYNAMICS_CKPT, or a W&B run given with
+--dynamics-run-id) reads the same two views. Mirrors start_server_droid.build_policy but uses
+MotionPolicyGripper (gripper gating).
+
+The config enables grouped adaptive channel gains, which update from the realized motion that
+an in-process runner reports through ``observe_rollout_feedback``. The websocket protocol has
+no such report, so through this server the gains stay at 1.0 and served rollouts run without
+them; an in-process MimicgenRunner with the same config adapts them.
 
     python -m vera.server.start_vera_server --embodiment mimicgen --port 8800 --vis-port 8801 --sample-steps 10
 """
 
-import gc as _gc
 import logging
 import os
 from pathlib import Path
 
 import torch
-from omegaconf import OmegaConf
 
-from vera.policy.motion_policy import (
-    ControllerCfg,
-    DynamicsCfg,
-    ModelCheckpoint,
-    PlannerCfg,
-    _load_algorithm_config_from_path,
-)
 from vera.policy.motion_policy_gripper import MotionPolicyGripper, MotionPolicyGripperCfg
 from vera.policy.cartesian_policy_support import AdaptiveControllerCfg
+from vera.server.builder_utils import (
+    default_flow_planner_data_root,
+    infer_debug_dump_model_name,
+    load_wan_planner_config,
+    local_or_wandb_dynamics_cfg,
+    resolve_context_pixel_frames,
+    resolve_sample_steps,
+    wan_controller_cfg,
+    wan_planner_cfg,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
-# ── omni WAN planner (combined_4env, exported from the live training step=9000) ──
-DEFAULT_WAN_ALGO_CONFIG_PATH = Path(
-    "/path/to/data/jacobian/exported/"
-    "omni_combined_4env_step9000/algo_config.yaml"
-)
-DEFAULT_FLOW_PLANNER_DATA_ROOT = Path(
-    "/path/to/data/kitti/jacobian_world_model/flow_planner"
-)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# ── WAN planner (the hosted mimicgen-wan-1.3b folder) ──
+DEFAULT_WAN_ALGO_CONFIG_PATH = _REPO_ROOT / "vera-ckpts" / "mimicgen-wan-1.3b" / "algo_config.yaml"
 
 # ── mimicgen Jacobian IDM (env-overridable to swap checkpoints/arch) ──
-#   default = x21o0cwe (dpt_vggt_fusion, jacobian-learning).
-#   VGGT v3 normfix = run 285ouq1q in project jacobian-mimicgen (vggt_jacobian arch).
 #   The loader (motion_policy_loading.load_checkpoint) is arch-agnostic: it reads the run's
 #   model_cfg + dataset normalization, so swapping run/project is enough.
+#   W&B is used only when a run id is given (--dynamics-run-id or VERA_DYNAMICS_RUN_ID) and the
+#   local checkpoint below is missing.
 DYNAMICS_ENTITY = os.environ.get("VERA_DYNAMICS_ENTITY", "your-wandb-entity")
 DYNAMICS_PROJECT = os.environ.get("VERA_DYNAMICS_PROJECT", "jacobian-learning")
-DEFAULT_DYNAMICS_RUN_ID = os.environ.get("VERA_DYNAMICS_RUN_ID", "x21o0cwe")
+DEFAULT_DYNAMICS_RUN_ID = os.environ.get("VERA_DYNAMICS_RUN_ID")
 
 # Local IDM checkpoint hook: VERA_MIMICGEN_DYNAMICS_CKPT points at a downloaded
 # model.ckpt with a config.yaml sidecar next to it (the HF bundle layout). If the
 # path exists we load it directly and skip wandb resolution entirely — needed on
 # machines without wandb access. Default matches the release checkpoint layout.
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DYNAMICS_CKPT = os.environ.get(
     "VERA_MIMICGEN_DYNAMICS_CKPT",
     str(_REPO_ROOT / "vera-ckpts" / "idm-mimicgen-285ouq1q" / "model.ckpt"),
@@ -63,98 +65,57 @@ DIFFUSION_SAMPLING_TIMESTEPS = 40
 MOTION_PLAN_SCALE = 1.0
 
 
-def _patch_wan_tuned_state_dict_prefix() -> None:
-    """Auto-detect Lightning ckpt prefix (model.model. vs model.) for the consolidated omni WAN."""
-    from vera.video_model.algorithms.wan.wan_t2v import WanTextToVideo, _load_checkpoint_weights_only
-
-    def _load_tuned_state_dict(self, prefix=None):
-        ckpt = _load_checkpoint_weights_only(self.cfg.model.tuned_ckpt_path, mmap=True, map_location="cpu")
-        sd = ckpt["state_dict"]
-        for try_prefix in ("model.model.", "model."):
-            filtered = {k[len(try_prefix):]: v for k, v in sd.items() if k.startswith(try_prefix)}
-            if filtered:
-                logging.info("[wan] loaded %d weights via prefix '%s'", len(filtered), try_prefix)
-                del ckpt; _gc.collect()
-                return filtered
-        del ckpt; _gc.collect()
-        raise RuntimeError(f"No model.model./model. prefix in {self.cfg.model.tuned_ckpt_path}")
-
-    WanTextToVideo._load_tuned_state_dict = _load_tuned_state_dict
-
-
 def build_policy(
     device: torch.device,
     algo_config_path: str | None = None,
     flow_planner_data_root: str | None = None,
-    dynamics_run_id: str = DEFAULT_DYNAMICS_RUN_ID,
+    dynamics_run_id: str | None = DEFAULT_DYNAMICS_RUN_ID,
     text_conditioning: str | None = None,
     sample_steps_override: int | None = None,
     lang_guidance_override: float | None = None,
     hist_guidance_override: float | None = None,
-    tracker_backend: str = "cotracker",   # alltracker produces wrong-direction flow on mimicgen (arm flees blocks)
+    tracker_backend: str = "cotracker",   # see docs/MIMICGEN_REPRODUCTION.md#tracker
     control_view_keys: list[str] | None = None,
     **_ignored,
 ) -> MotionPolicyGripper:
     algo_config_path = algo_config_path or str(DEFAULT_WAN_ALGO_CONFIG_PATH)
-    flow_planner_data_root = flow_planner_data_root or str(DEFAULT_FLOW_PLANNER_DATA_ROOT)
+    flow_planner_data_root = flow_planner_data_root or default_flow_planner_data_root(algo_config_path)
     view_keys = list(control_view_keys) if control_view_keys else MIMICGEN_VIEW_KEYS
 
     # --- env overrides for the mimicgen control params (no CLI plumbing) ---
     #  VERA_TRACKER_BACKEND   (overrides the build_policy arg; default cotracker)
     #  VERA_MOTION_PLAN_SCALE (default 1.0)
-    #  VERA_N_ACTION_STEPS    (default 10; number of committed steps per planned chunk)
+    #  VERA_N_ACTION_STEPS    (default 8; number of committed steps per planned chunk)
     tracker_backend = os.environ.get("VERA_TRACKER_BACKEND", tracker_backend)
     motion_plan_scale = float(os.environ.get("VERA_MOTION_PLAN_SCALE", MOTION_PLAN_SCALE))
-    n_action_steps = int(os.environ.get("VERA_N_ACTION_STEPS", "10"))
+    n_action_steps = int(os.environ.get("VERA_N_ACTION_STEPS", "8"))
 
-    wan_cfg = OmegaConf.create(_load_algorithm_config_from_path(algo_config_path)).algorithm
-    stride = int(wan_cfg.vae.stride[0])
-    n_latent = int(wan_cfg.diffusion_forcing.N)
-    m_latent = int(wan_cfg.diffusion_forcing.M)
-    eff_steps = sample_steps_override if sample_steps_override is not None else int(
-        getattr(wan_cfg, "sample_steps", DIFFUSION_SAMPLING_TIMESTEPS))
-    future_pixel_frames = m_latent * stride
-    # context length MUST match the trained N: required_pixel_frames = 1 + (N-1)*stride. This is the
-    # number of context frames the WAN was trained on (decodes to N context latents under the VAE
-    # stride). The eval (_load_wan_runtime_info) uses exactly this. (The old `1 + 2*stride` fallback
-    # under-contexted the model badly — e.g. 9 instead of 21 for N=6,stride=4 — degrading the dream.)
-    ctx_field = OmegaConf.select(wan_cfg, "inference.context_pixel_frames", default=None)
-    context_pixel_frames = int(ctx_field) if ctx_field is not None else 1 + max(n_latent - 1, 0) * stride
+    wan = load_wan_planner_config(algo_config_path)
+    eff_steps, _ = resolve_sample_steps(wan, sample_steps_override, DIFFUSION_SAMPLING_TIMESTEPS)
+    future_pixel_frames = wan.future_pixel_frames
+    # context length MUST match the trained N: required_pixel_frames = 1 + (N-1)*stride, the
+    # number of context frames the WAN was trained on (it decodes to N context latents under the
+    # VAE stride). A shorter context, e.g. 9 instead of 21 frames for N=6, stride=4, degrades the
+    # dream.
+    context_pixel_frames, _ = resolve_context_pixel_frames(wan, max(wan.n_latent - 1, 0))
 
     logging.info(
-        "MIMICGEN WAN budget: N=%d M=%d stride=%d ctx=%d future=%d steps=%d views=%s dyn=%s",
-        n_latent, m_latent, stride, context_pixel_frames, future_pixel_frames,
-        eff_steps, view_keys, dynamics_run_id,
+        "MIMICGEN WAN budget: N=%d M=%d stride=%d ctx=%d future=%d steps=%d views=%s",
+        wan.n_latent, wan.m_latent, wan.stride, context_pixel_frames, future_pixel_frames,
+        eff_steps, view_keys,
     )
     logging.info("MIMICGEN control params: motion_plan_scale=%.2f n_action_steps=%d tracker=%s",
                  motion_plan_scale, n_action_steps, tracker_backend)
 
-    planner_cfg = PlannerCfg(
-        ckpt=None, ckpt_path=None,
-        algorithm_config_path=algo_config_path,
-        diffusion_sampling_timesteps=eff_steps,
-        flow_planner_data_root=flow_planner_data_root,
-        tracker_backend=tracker_backend,
-        tracker_enabled=True, tracker_return_visualization=True,
-        alltracker_enabled=True, alltracker_return_visualization=True,
-        alltracker_rate=2, alltracker_query_frame=0,
-        alltracker_inference_iters=4, alltracker_conf_thr=0.6, alltracker_bkg_opacity=0.0,
+    planner_cfg = wan_planner_cfg(
+        algo_config_path, eff_steps, flow_planner_data_root, tracker_backend,
     )
     # prefer a local checkpoint (env var / release layout) over wandb resolution
-    if Path(DEFAULT_DYNAMICS_CKPT).exists():
-        logging.info("MIMICGEN IDM: local ckpt %s", DEFAULT_DYNAMICS_CKPT)
-        dynamics_cfg = DynamicsCfg(ckpt_path=DEFAULT_DYNAMICS_CKPT)
-    else:
-        logging.info("MIMICGEN IDM: wandb run %s/%s/%s", DYNAMICS_ENTITY, DYNAMICS_PROJECT, dynamics_run_id)
-        dynamics_cfg = DynamicsCfg(
-            ckpt=ModelCheckpoint(
-                entity=DYNAMICS_ENTITY, project=DYNAMICS_PROJECT,
-                run_id=dynamics_run_id, option="latest", force_redownload=False,
-            ),
-        )
-    controller_cfg = ControllerCfg(
-        lam=0.0, clip_du=10000.0, action_scale=1.0, smoothing=0.0, weight_flow_thresh=0.0,
+    dynamics_cfg = local_or_wandb_dynamics_cfg(
+        DEFAULT_DYNAMICS_CKPT, DYNAMICS_ENTITY, DYNAMICS_PROJECT, dynamics_run_id,
+        label="MIMICGEN", env_var="VERA_MIMICGEN_DYNAMICS_CKPT",
     )
+    controller_cfg = wan_controller_cfg()
     cfg = MotionPolicyGripperCfg(
         name="motion_policy_gripper",
         motion_planner=planner_cfg,
@@ -167,7 +128,7 @@ def build_policy(
         n_action_steps=n_action_steps,
         context_frames=context_pixel_frames,
         control_view_keys=view_keys,
-        debug_dump_model_name="omni_combined_4env_step9000",
+        debug_dump_model_name=infer_debug_dump_model_name(algo_config_path, wan.algorithm),
         gripper_command_mode="gated",
         gripper_thresh=0.18,
         gripper_close_thresh=0.18,
@@ -180,6 +141,7 @@ def build_policy(
         gripper_fixed_value=None,
         action_scale_translation=0.12,
         action_scale_yaw=1.0 / 45.0,  # 0.0222
+        # Served over the websocket these gains stay at 1.0 (see the module docstring).
         adaptive_controller=AdaptiveControllerCfg(
             enabled=True,
             mode="state_delta_grouped",

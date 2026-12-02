@@ -6,7 +6,7 @@ snapshot, decodes it, and writes to an mp4 via OpenCV.
 Usage:
     python -m vera.server.save_vis_video \
         --vis-host localhost --vis-port 8779 \
-        --output /path/to/repo/outputs/policy_vis.mp4
+        --output outputs/policy_vis.mp4
 """
 
 from __future__ import annotations

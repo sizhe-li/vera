@@ -1,13 +1,14 @@
-# Train the OMNI 14B I2V (N=6, M=4) WAN video model on the self-contained
-# combined_4env cross-embodiment mixture, end-to-end via vera.main.
+# Train the cross-embodiment 14B I2V (N=6, M=4) WAN video model (omni-wan) on the
+# combined_4env mixture, end-to-end via vera.main.
 #
 # Run:
 #   python -m vera.main --config-name=config_wan_combined_4env \
 #       experiment.training.max_steps=2 experiment.training.batch_size=1
 #
-# Model init: finetune from the exported OMNI step-9000 checkpoint
-# (algorithm.model.tuned_ckpt_path in wan_i2v.yaml). The WAN model is built on
-# meta from the I2V base config.json then loaded with the OMNI weights.
+# Model init: finetune from the checkpoint file named by VERA_WAN_TUNED_CKPT
+# (algorithm.model.tuned_ckpt_path in wan_i2v.yaml); the run stops with an error
+# when it is unset. The WAN model is built on meta from the I2V base config.json
+# then loaded with those weights.
 
 defaults:
   - config
@@ -43,7 +44,7 @@ experiment:
 wandb:
   project: vera-video-wan
   group: omni-combined-4env
-  tags: [wan, i2v, omni, combined_4env, 14b, h200]
+  tags: [wan, i2v, omni, combined_4env, 14b]
 
 hydra:
   run:

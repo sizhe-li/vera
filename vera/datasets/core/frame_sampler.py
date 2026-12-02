@@ -1,12 +1,12 @@
 """Shared fps-aware temporal frame sampling.
 
-This unifies the two original frame-sampling strategies:
+Both stages sample frames the same way:
 
-* flow-planner (video model) — ``datasets/video_base.py::_temporal_sample``: subsample by an
-  integer fps ratio (``override_fps`` / ``data_fps``) and pick ``n_frames`` evenly inside a
-  source window chosen by ``trim_mode`` (``random_cut`` / ``first_chunk`` / ``speedup``), with
-  ``pad_mode`` (``pad_last`` / ``slowdown`` / ``discard``) when the clip is too short.
-* okto (Jacobian IDM) — a uniform window over the trajectory. That is exactly this sampler with
+* video model: subsample by an integer fps ratio (``source_fps`` / ``target_fps``) and pick
+  ``n_frames`` evenly inside a source window chosen by ``trim_mode`` (``random_cut`` /
+  ``first_chunk`` / ``speedup``), with ``pad_mode`` (``pad_last`` / ``slowdown`` / ``discard``)
+  when the clip is too short.
+* Jacobian IDM: a uniform window over the trajectory, which is this sampler with
   ``temporal_stride=1`` (i.e. ``target_fps == source_fps``) and ``trim_mode="window"``.
 
 Pure NumPy, no torch / no I/O — unit-testable without data. Returns integer source-frame indices.
@@ -30,11 +30,10 @@ class FrameSamplerConfig:
         n_frames: number of output frames to return.
         source_fps: native fps of the raw clip.
         target_fps: desired fps (<= source_fps). ``None`` -> no subsampling (= source_fps).
-            ``source_fps`` must be an integer multiple of ``target_fps`` (matches flow-planner's
-            assertion ``override_fps % data_fps == 0``).
+            ``source_fps`` must be an integer multiple of ``target_fps``.
         temporal_stride: explicit subsample stride; overrides the fps-derived stride when set.
         trim_mode: how to pick the source window when the clip is longer than needed.
-            ``window`` is an alias for ``first_chunk`` (the okto uniform-window default).
+            ``window`` is an alias for ``first_chunk`` (the Jacobian IDM uniform window).
         pad_mode: how to handle clips shorter than the requested window.
     """
 
@@ -75,8 +74,8 @@ def sample_frame_indices(
 ) -> np.ndarray:
     """Pick ``cfg.n_frames`` source-frame indices from a clip of ``num_src_frames`` frames.
 
-    With ``rng=None`` the sampling is deterministic (``random_cut`` starts at 0), which is what the
-    parity test and reproducible eval rely on. Returns an int64 array of shape ``(n_frames,)``,
+    With ``rng=None`` the sampling is deterministic (``random_cut`` starts at 0), which the tests
+    and reproducible eval rely on. Returns an int64 array of shape ``(n_frames,)``,
     each index in ``[0, num_src_frames - 1]``.
     """
     if num_src_frames < 1:

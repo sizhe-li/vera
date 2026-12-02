@@ -1,6 +1,7 @@
-# okto/utils/registry.py
+"""Name-to-class registry used for models and training tasks."""
 from __future__ import annotations
 
+from importlib import import_module
 from typing import Any, Dict, Generic, Type, TypeVar
 
 from omegaconf import DictConfig
@@ -17,6 +18,7 @@ class Registry(Generic[TImpl, TCfg]):
         self._impl: Dict[str, Type[TImpl]] = {}
         self._cfg: Dict[str, Type[TCfg] | None] = {}
         self._name_aliases = name_aliases or {}
+        self._lazy: Dict[str, tuple[str, str, str | None]] = {}
 
     def _resolve_name(self, name: str) -> str:
         return self._name_aliases.get(name, name)
@@ -24,6 +26,36 @@ class Registry(Generic[TImpl, TCfg]):
     # --------------------------------------------------
     # Registration
     # --------------------------------------------------
+    def declare(
+        self,
+        name: str,
+        module: str,
+        implementation: str,
+        config: str | None = None,
+    ):
+        """Advertise a builtin without importing its module until first use."""
+        spec = (module, implementation, config)
+        if name in self._lazy and self._lazy[name] != spec:
+            raise KeyError(f"{self.name} '{name}' already declared")
+        self._lazy[name] = spec
+
+    def _load(self, name: str):
+        if name in self._impl or name not in self._lazy:
+            return
+        module, implementation, config = self._lazy[name]
+        try:
+            loaded = import_module(module)
+        except ImportError as exc:
+            raise ImportError(
+                f"Cannot load {self.name} '{name}' from {module}: {exc}"
+            ) from exc
+        # Decorated classes register themselves on import; others are
+        # registered here from the declaration.
+        if name not in self._impl:
+            self.register(name, cfg_cls=getattr(loaded, config) if config else None)(
+                getattr(loaded, implementation)
+            )
+
     def register(
         self,
         name: str,
@@ -44,19 +76,21 @@ class Registry(Generic[TImpl, TCfg]):
     # --------------------------------------------------
     def get_impl(self, name: str) -> Type[TImpl]:
         name = self._resolve_name(name)
+        self._load(name)
         if name not in self._impl:
             raise KeyError(
                 f"Unknown {self.name} '{name}'. "
-                f"Available: {sorted(self._impl.keys())}"
+                f"Available: {self.list()}"
             )
         return self._impl[name]
 
     def get_cfg(self, name: str) -> Type[TCfg] | None:
         name = self._resolve_name(name)
+        self._load(name)
         if name not in self._cfg:
             raise KeyError(
                 f"Unknown {self.name} config '{name}'. "
-                f"Available: {sorted(self._cfg.keys())}"
+                f"Available: {self.list()}"
             )
         return self._cfg[name]
 
@@ -101,4 +135,4 @@ class Registry(Generic[TImpl, TCfg]):
     # Introspection
     # --------------------------------------------------
     def list(self) -> list[str]:
-        return sorted(self._impl.keys())
+        return sorted(self._impl.keys() | self._lazy.keys())

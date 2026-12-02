@@ -1,19 +1,12 @@
 """Per-embodiment inverse-dynamics action models (``du`` derivation).
 
-This is the SELF-CONTAINED, REDUCED port of okto's ``ActionModel`` family
-(``project/okto/datasets/action/loaders/action_loader.py``). okto has ~12 action
-classes selected per-dataset by ``RobomimicDataset._resolve_action_mode`` /
-``DroidDataset`` / ``DrakeAllegroDataset`` / ``PushTDataset``; for public release we
-keep ONLY the models actually used for the four supported embodiments, behind a
-single tiny :class:`ActionModel` ABC and a config-driven :func:`resolve_action_model`
-selector (mirroring okto's per-dataset ``self.action_model = ...`` choice).
+One model per supported embodiment, behind a small :class:`ActionModel` ABC and the
+config-driven :func:`resolve_action_model` selector (``cfg.action_mode``).
 
-The math in each ``compute`` is a faithful port of the cited okto class — the only
-structural change is that trajectory reads go through a ``loader`` object
-(``loader.load_trajectory(episode, key, row_indices=None) -> np.ndarray``) instead of
-okto's ``meta``-keyed packed/h5 IO, and trajectory KEYS + SCALES are read from the
-dataset ``cfg`` rather than hardcoded inside the class. This keeps the models general
-over embodiment: nothing okto-specific (no ``import okto``) leaks into the data path.
+Trajectory reads go through a ``loader`` object
+(``loader.load_trajectory(episode, key, row_indices=None) -> np.ndarray``), and the
+trajectory keys and scales are read from the dataset ``cfg``, so the same classes serve
+any dataset that stores the matching arrays.
 
 Returns: each ``compute`` yields a ``np.ndarray`` of shape ``[N, action_dim]`` (float64;
 the dataset casts to torch float32 and applies ``du_scale`` + action normalization).
@@ -22,21 +15,16 @@ the dataset casts to torch float32 and applies ``du_scale`` + action normalizati
 from __future__ import annotations
 
 import abc
-from typing import Any, List, Optional, Sequence
+from typing import Any, Sequence
 
 import numpy as np
 
 
 # --------------------------------------------------------------------------
-# SE(3) geometry helpers — ported verbatim from okto action_loader.py
-#   pose_to_matrix       (action_loader.py:418)
-#   euler_pose_to_matrix (action_loader.py:426)
-#   matrix_to_twist      (action_loader.py:439)
-# (Previously lived in vera/datasets/base.py as _pose_to_matrix/_matrix_to_twist;
-#  de-duplicated here — they belong with the SE3 action models.)
+# SE(3) geometry helpers
 # --------------------------------------------------------------------------
 def pose_to_matrix(pos: np.ndarray, quat: np.ndarray) -> np.ndarray:
-    """(3,), (4,) -> (4,4) homogeneous transform. okto ``pose_to_matrix``."""
+    """(3,) position, (4,) xyzw quaternion -> (4,4) homogeneous transform."""
     from scipy.spatial.transform import Rotation as R
 
     T = np.eye(4, dtype=np.float64)
@@ -46,7 +34,7 @@ def pose_to_matrix(pos: np.ndarray, quat: np.ndarray) -> np.ndarray:
 
 
 def euler_pose_to_matrix(cartesian_pose: np.ndarray) -> np.ndarray:
-    """(6,) xyz + euler_xyz -> (4,4) homogeneous transform. okto ``euler_pose_to_matrix``."""
+    """(6,) xyz + euler_xyz -> (4,4) homogeneous transform."""
     from scipy.spatial.transform import Rotation as R
 
     cartesian_pose = np.asarray(cartesian_pose, dtype=np.float64)
@@ -59,7 +47,7 @@ def euler_pose_to_matrix(cartesian_pose: np.ndarray) -> np.ndarray:
 
 
 def matrix_to_twist(dT: np.ndarray) -> np.ndarray:
-    """SE(3) delta -> (6,) [v, omega(rotvec)]. okto ``matrix_to_twist``."""
+    """SE(3) delta -> (6,) [v, omega(rotvec)]."""
     from scipy.spatial.transform import Rotation as R
 
     omega = R.from_matrix(dT[:3, :3]).as_rotvec()
@@ -67,15 +55,10 @@ def matrix_to_twist(dT: np.ndarray) -> np.ndarray:
     return np.concatenate([v, omega], axis=0)
 
 
-# Backward-compat aliases for the names previously exported from base.py.
-_pose_to_matrix = pose_to_matrix
-_matrix_to_twist = matrix_to_twist
-
-
 # --------------------------------------------------------------------------
-# DROID transition-pair selection (fixed + time-aware).
-# Ported from okto action_loader.py:803 (_resolve_fixed_transition_pairs) and
-# :819 (_resolve_time_aware_transition_pairs).
+# DROID transition-pair selection. Fixed: t1 = t + linearize. Time-aware: t1 is the
+# first frame whose timestamp is at least target_delta_sec after t (by default the
+# median frame interval times linearize), and never earlier than t + 1.
 # --------------------------------------------------------------------------
 def _resolve_fixed_transition_pairs(timesteps, horizon: int, linearize: int):
     ts = np.asarray(timesteps, dtype=np.int64)
@@ -125,7 +108,7 @@ def _resolve_time_aware_transition_pairs(
     return ts, ts1
 
 
-# Timestamp keys for DROID time-aware delta (okto _load_droid_timestamp_ns_from_packed).
+# Timestamp keys for the DROID time-aware delta, by time_delta_source.
 _DROID_TIMESTAMP_KEYS = {
     "control_step_start": "observation/timestamp/control/step_start",
     "control_step_end": "observation/timestamp/control/step_end",
@@ -153,7 +136,7 @@ class ActionModel(abc.ABC):
 
 
 # --------------------------------------------------------------------------
-# SE3-quat (Panda eef): okto RobomimicLiftSE3DeltaAction (action_loader.py:884)
+# SE3-quat (Panda eef): robomimic and MimicGen
 # --------------------------------------------------------------------------
 class SE3QuatDeltaAction(ActionModel):
     """Panda eef SE(3)-quat finite-diff twist + left-finger gripper delta.
@@ -161,8 +144,8 @@ class SE3QuatDeltaAction(ActionModel):
     du = [Δx, Δθ(rotvec), Δg_left];  Δx,Δθ from SE(3) finite diff of (pos, quat),
     Δg_left = gripper_qpos[t+1, 0] - gripper_qpos[t, 0].
 
-    Faithful port of okto ``RobomimicLiftSE3DeltaAction.compute`` (action_loader.py:904).
-    Trajectory keys + scales read from cfg (action_pos_key/action_quat_key/
+    The twist comes from dT = T1 @ inv(T0). Trajectory keys + scales read from cfg
+    (action_pos_key/action_quat_key/
     action_gripper_key, se3_scale, gripper_scale).
     """
 
@@ -191,7 +174,7 @@ class SE3QuatDeltaAction(ActionModel):
 
 
 # --------------------------------------------------------------------------
-# DROID SE3 (euler-6D): okto DroidSE3DeltaAction (action_loader.py:1105)
+# DROID SE3 (euler-6D)
 # --------------------------------------------------------------------------
 class DroidSE3DeltaAction(ActionModel):
     """DROID observed-state SE(3) delta from euler-6D cartesian + scalar gripper.
@@ -200,7 +183,6 @@ class DroidSE3DeltaAction(ActionModel):
     rotation is computed geometrically via SE(3) (not euler subtraction). Optional
     time-aware delta resolves t+1 by timestamp instead of fixed +linearize.
 
-    Faithful port of okto ``DroidSE3DeltaAction.compute`` (action_loader.py:1123).
     Keys: cfg.droid_cartesian_key / cfg.droid_gripper_key (+ time-aware via
     cfg.use_time_aware_delta / time_delta_source / target_delta_sec).
     """
@@ -254,7 +236,7 @@ class DroidSE3DeltaAction(ActionModel):
 
 
 # --------------------------------------------------------------------------
-# Allegro qpos: okto DrakeAllegroQposDeltaAction (action_loader.py:1195)
+# Joint-space qpos delta: Allegro
 # --------------------------------------------------------------------------
 class QposDeltaAction(ActionModel):
     """Joint-space qpos finite-difference action: du = qpos[t+Δ] - qpos[t].
@@ -262,7 +244,6 @@ class QposDeltaAction(ActionModel):
     Used for the Drake Allegro hand (16-DOF) or any traj with a ``qpos`` key.
     Optionally restricts to cfg.qpos_indices.
 
-    Faithful port of okto ``DrakeAllegroQposDeltaAction.compute`` (action_loader.py:1208).
     Keys/scale: cfg.qpos_key (default "qpos"), cfg.qpos_indices, cfg.action_scale.
     """
 
@@ -287,17 +268,16 @@ class QposDeltaAction(ActionModel):
 
 
 # --------------------------------------------------------------------------
-# PushT pos-command delta: okto PushTPosCmdDeltaAction (action_loader.py:138)
-# NOTE: PushT actions live in the zarr, NOT the packed NPZ. This model requires a
-# loader exposing the zarr action/state arrays + a per-episode (start,end) global
-# index map; the packed format alone is insufficient (see okto docstring). It is
-# implemented for completeness but will raise a clear error if the loader cannot
-# provide zarr actions — so it does not silently produce wrong du.
+# PushT pos-command delta
+# PushT actions live in the zarr replay buffer, not in the packed NPZ. The loader
+# provides them through load_pusht_zarr() (see pusht_zarr.py), which also gives the
+# episode boundaries used to map episode-local timesteps to global rows. A loader
+# without it raises an error instead of producing a wrong du.
 # --------------------------------------------------------------------------
 class PushTPosCmdDeltaAction(ActionModel):
     """PushT command-frame delta: du = (action[t] - action[t-1]) / action_abs_max,
     clipped to [-1, 1]; first-frame (t=0) falls back to the state delta normalized to
-    [-1, 1]. Faithful port of okto ``PushTPosCmdDeltaAction.compute`` (action_loader.py:199).
+    [-1, 1].
 
     REQUIRES zarr actions (not in the packed NPZ). The loader must expose
     ``load_pusht_zarr()`` returning an object with ``action``/``state`` arrays,
@@ -348,11 +328,11 @@ class PushTPosCmdDeltaAction(ActionModel):
 
 
 # --------------------------------------------------------------------------
-# Selector — mirrors okto's per-dataset action_model choice
-#   robomimic/mimicgen -> RobomimicLiftSE3DeltaAction (robomimic_dataset.py:166)
-#   droid              -> DroidSE3DeltaAction (droid_dataset.py:397)
-#   allegro            -> DrakeAllegroQposDeltaAction (drake_allegro_dataset.py:146)
-#   pusht              -> PushTPosCmdDeltaAction (pusht_dataset.py:137)
+# Selector (cfg.action_mode)
+#   robomimic/mimicgen -> se3_quat       (SE3QuatDeltaAction)
+#   droid              -> droid_se3      (DroidSE3DeltaAction)
+#   allegro            -> qpos_delta     (QposDeltaAction)
+#   pusht              -> pusht_pos_cmd  (PushTPosCmdDeltaAction)
 # --------------------------------------------------------------------------
 _ACTION_MODELS = {
     "se3_quat": SE3QuatDeltaAction,
@@ -365,9 +345,8 @@ _ACTION_MODELS = {
 def resolve_action_model(cfg: Any) -> ActionModel:
     """Select the ActionModel from ``cfg.action_mode`` (default ``se3_quat``).
 
-    Default preserves current behavior: robomimic/mimicgen packed datasets that do
-    not set ``action_mode`` get the SE3-quat model, identical to the old hardcoded
-    base.py path. Mirrors okto's per-dataset ``self.action_model = ...`` selection.
+    Robomimic/MimicGen packed datasets that do not set ``action_mode`` get the
+    SE3-quat model.
     """
     mode = str(getattr(cfg, "action_mode", None) or "se3_quat")
     cls = _ACTION_MODELS.get(mode)

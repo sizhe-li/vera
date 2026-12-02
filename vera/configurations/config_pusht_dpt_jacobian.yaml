@@ -1,0 +1,33 @@
+# PushT Jacobian IDM with the DPT field (DINOv2-small backbone, M neck) at 252 px, the
+# architecture of the released pusht-idm checkpoint, trained on the PushT noise episodes.
+# The released checkpoint also used motion-track supervision, which the hosted pack does not
+# include, so this recipe supervises flow only.
+defaults:
+  - config
+  - override /experiment: jacobian_learning
+  - override /dataset: pusht_noise_packed
+  - override /algorithm: image_jacobian
+  - override /algorithm/model: pusht_dpt
+  - _self_
+
+name: pusht_dpt_jacobian
+
+algorithm:
+  compile: true
+  supervision: flow
+  model:
+    image_size: ${dataset.resolution}
+    backbone_preset: small
+    neck_preset: M
+
+experiment:
+  training:
+    lr: 5e-4
+    batch_size: 32
+    max_epochs: 32
+    data:
+      num_workers: 32
+    checkpointing:
+      every_n_train_steps: 1000
+  validation:
+    val_every_n_step: 1000

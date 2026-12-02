@@ -1,0 +1,7 @@
+name: dpt
+command_dim: 2
+spatial_dim: 2
+# DPT size: set here or override via shortcut (e.g. @DPT/S, @DPT/L)
+# backbone_preset: small  # small | base | large | giant
+# neck_preset: M         # S | M | L | XL  (or set neck_hidden_sizes explicitly)
+

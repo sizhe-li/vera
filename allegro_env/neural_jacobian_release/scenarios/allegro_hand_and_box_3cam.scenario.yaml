@@ -1,0 +1,98 @@
+# The camera layout of the Allegro-Sim training data: three 480x480 cameras on
+# floating bodies, posed at reset (allegro.env.get_default_q_cameras).
+directives:
+
+- add_model:
+    name: box
+    file: package://quasistatic_simulator/box_0.06m.sdf
+    default_free_body_pose:
+        box:
+            translation: [0.065, 0.0, 0.04]
+            rotation: !Rpy {deg: [0.0, 0.0, 0.0]}
+
+- add_directives:
+    file: package://quasistatic_simulator/allegro_hand_curated_with_ground.yml
+
+#############################
+########## Cameras ##########
+#############################
+
+# Mobile camera body (free-floating)
+- add_model:
+    name: camera_body_0
+    file: package://quasistatic_simulator/camera_body.sdf
+
+- add_model:
+    name: camera_body_1
+    file: package://quasistatic_simulator/camera_body.sdf
+
+- add_model:
+    name: camera_body_2
+    file: package://quasistatic_simulator/camera_body.sdf
+
+cameras:
+
+    camera0:
+        name: camera_0
+        show_rgb: False
+        depth: True
+        renderer_class: RenderEngineGl
+        X_PB:
+          base_frame: camera_body_0::camera_body
+        X_BD:
+          translation: [0.0, 0.0, 0.0]
+          rotation: !Rpy { deg: [0.0, 0.0, 0.0]}
+        width: 480
+        height: 480
+        focal:
+            x: 388.56
+            y: 388.56
+        center_x: 242.61
+        center_y: 242.01
+
+    camera1:
+        name: camera_1
+        show_rgb: False
+        depth: True
+        renderer_class: RenderEngineGl
+        X_PB:
+          base_frame: camera_body_1::camera_body
+        X_BD:
+          translation: [0.0, 0.0, 0.0]
+          rotation: !Rpy { deg: [0.0, 0.0, 0.0]}
+        width: 480
+        height: 480
+        focal:
+            x: 388.56
+            y: 388.56
+        center_x: 242.61
+        center_y: 242.01
+
+    camera2:
+        name: camera_2
+        show_rgb: False
+        depth: True
+        renderer_class: RenderEngineGl
+        X_PB:
+          base_frame: camera_body_2::camera_body
+        X_BD:
+          translation: [0.0, 0.0, 0.0]
+          rotation: !Rpy { deg: [0.0, 0.0, 0.0]}
+        width: 480
+        height: 480
+        focal:
+            x: 388.56
+            y: 388.56
+        center_x: 242.61
+        center_y: 242.01
+
+plant_config:
+    time_step: 5e-3
+
+model_drivers:
+    allegro_hand_right: !PdControlledDriver
+        position_gains: [ 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,]
+        joint_damping: [ 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]
+
+    box: !PositionPassThroughDriver
+        {}

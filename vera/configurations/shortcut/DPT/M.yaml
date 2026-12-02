@@ -1,0 +1,6 @@
+# @DPT/M — medium DPT: small backbone + M neck (default)
+algorithm:
+  model:
+    image_size: ${dataset.resolution}
+    backbone_preset: small
+    neck_preset: M

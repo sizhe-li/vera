@@ -1,0 +1,5 @@
+# @DPT/L — large DPT: base backbone + L neck
+algorithm:
+  model:
+    backbone_preset: base
+    neck_preset: L

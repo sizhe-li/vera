@@ -3,17 +3,13 @@ defaults:
 
 name: pusht
 robot_name: pusher
-dataset_type: standard
-sample_mode: standard
-# Per-embodiment IDM action model (vera/datasets/core/actions.py): pos-command delta
-# — matches okto PushTPosCmdDeltaAction. NOTE: PushT actions live in the zarr, NOT the
-# packed NPZ, so this model needs a PushtZarr loader (cfg.pusht_zarr_root); the packed
-# core loader does not yet provide one, so the IDM du path for pusht is not wired end-
-# to-end (the class is implemented + unit-tested for parity against okto).
+# Per-embodiment IDM action model (vera/datasets/core/actions.py): pos-command delta.
+# PushT actions live in the zarr replay buffer, not in the packed NPZ: the packed
+# loader reads them from pusht_zarr_root (vera/datasets/core/pusht_zarr.py).
 action_mode: pusht_pos_cmd
 qpos_indices: [0, 1]
 action_scale: 1.0
-# Override root/pusht_zarr_root via CLI or use pusht_packed.yaml / pusht_srg1.yaml
+# Override root/pusht_zarr_root via CLI or use pusht_packed.yaml
 root: ???
 pusht_zarr_root: ???
 overfit_idx: null
@@ -30,10 +26,8 @@ camera:
   views: ["00"]
   image_size: [252, 252]
 
-load_motion_tracks: true
 
 # Algorithm-facing (motion policy / video)
-save_dir: data/pusht_placeholder
 max_frames: ${dataset.window_length}
 context_length: ${dataset.context_frames}
 resolution: 252

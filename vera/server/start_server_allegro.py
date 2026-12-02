@@ -1,48 +1,45 @@
-"""Start a MotionPolicyAllegro server for the Allegro hand setup.
+"""Build the MotionPolicyAllegro that the Allegro hand server runs.
 
-Cluster side of the 2-machine Allegro deploy architecture:
+``python -m vera.server.start_vera_server --embodiment allegro`` serves
+``build_policy`` over the websocket protocol. The policy emits
+training-normalized [-1, 1] du; MotionPolicyAllegro denormalizes it with the
+dynamics-checkpoint normalization metadata before returning, so what goes
+over the wire is already a physical 16-DOF joint delta in radians. The client
+adds it to its joint reference to get the absolute joint target.
 
-  +------------------+       ws (msgpack)        +-----------------+
-  |  GPU cluster     |  <----------------------> |  hand-host      |
-  |  WAN + VGGT-J    |   port 8767 (default)     |  AllegroHwEnv   |
-  |                  |                           |  (LCM internally)|
-  +------------------+                           +-----------------+
+Usage:
+    python -m vera.server.start_vera_server --embodiment allegro --port 8767 \\
+        --algo-config <planner folder>/algo_config.yaml \\
+        --dynamics-run-id <dynamics run id>
 
-Emits training-normalized [-1, 1] du; MotionPolicyAllegro denormalizes via
-the dynamics-checkpoint normalization metadata before returning, so what
-goes over the wire is already a physical 16-DOF joint delta in radians.
-The hand-host runner adds it to the current q to get the absolute joint
-target and sends a chunk to ``AllegroHardwareEnv.step``.
-
-Usage (cluster):
-    python -m vera.server.start_server_allegro \\
-        --algo-config /path/to/flow-planner/data/exported_models/allegro_mv_1B/better_algo_config.yaml \\
-        --dynamics-run-id 3apgu9s9
-
-To connect from the hand-host:
-    # SSH tunnel (recommended):
-    ssh -N -L 8767:localhost:8767 user@cluster
-    python -m tasks_diffusion_policy.neural_jacobian.allegro.scripts.examples.allegro_ws_runner --host localhost --port 8767
+Both flags are required; there is no default planner or IDM. Instead of
+--dynamics-run-id, VERA_ALLEGRO_DYNAMICS_CKPT can point at a local IDM
+model.ckpt with its config.yaml next to it, which then takes precedence.
+VERA_DYNAMICS_ENTITY and VERA_DYNAMICS_PROJECT set the W&B project of the
+dynamics run. The controller uses the three views camera_0, camera_1 and
+camera_2 of the Allegro-Sim environment in allegro_env/ (docs/ALLEGRO.md);
+VERA_ALLEGRO_CONTROL_VIEWS lists other camera names, comma-separated.
 """
 
 import faulthandler
-import gc as _gc
 import logging
-from pathlib import Path
+import os
 
 import torch
-from omegaconf import OmegaConf
 
-from vera.policy.motion_policy import (
-    ControllerCfg,
-    DynamicsCfg,
-    ModelCheckpoint,
-    PlannerCfg,
-    _load_algorithm_config_from_path,
-)
 from vera.policy.motion_policy_allegro import (
     MotionPolicyAllegro,
     MotionPolicyAllegroCfg,
+)
+from vera.server.builder_utils import (
+    apply_guidance_overrides,
+    default_flow_planner_data_root,
+    load_wan_planner_config,
+    local_or_wandb_dynamics_cfg,
+    resolve_context_pixel_frames,
+    resolve_sample_steps,
+    wan_controller_cfg,
+    wan_planner_cfg,
 )
 
 logging.basicConfig(
@@ -50,74 +47,30 @@ logging.basicConfig(
     format="%(asctime)s %(name)s %(levelname)s %(message)s",
 )
 
-faulthandler.enable(all_threads=True)
-
-# ── WAN planner config (allegro multi-view 1B) ─────────────────────
-DEFAULT_WAN_ALGO_CONFIG_PATH = Path(
-    "/path/to/flow-planner/data/exported_models/"
-    "allegro_mv_1B/better_algo_config.yaml"
-)
-DEFAULT_FLOW_PLANNER_DATA_ROOT = Path(
-    "/path/to/flow-planner/data"
-)
-
 # ── Dynamics (Jacobian) checkpoints ────────────────────────────────
-# 3apgu9s9 = mega 4-dataset VGGT-Jacobian run (current).
-# Override via --dynamics-run-id when a newer run becomes preferred.
-DYNAMICS_ENTITY = "your-wandb-entity"
-DYNAMICS_PROJECT = "jacobian-learning"
-DEFAULT_DYNAMICS_RUN_ID = "3apgu9s9"
+DYNAMICS_ENTITY = os.environ.get("VERA_DYNAMICS_ENTITY", "your-wandb-entity")
+DYNAMICS_PROJECT = os.environ.get("VERA_DYNAMICS_PROJECT", "jacobian-learning")
+DEFAULT_DYNAMICS_RUN_ID = None
+
+# Local IDM checkpoint hook: VERA_ALLEGRO_DYNAMICS_CKPT points at a model.ckpt with a
+# config.yaml sidecar next to it. If the path exists we load it directly and skip wandb
+# resolution entirely.
+DEFAULT_DYNAMICS_CKPT = os.environ.get("VERA_ALLEGRO_DYNAMICS_CKPT")
 
 # ── Runtime defaults ───────────────────────────────────────────────
 DIFFUSION_SAMPLING_TIMESTEPS = 40
 MOTION_PLAN_SCALE = 3.0
 
-# ── Allegro camera views (mega training: 12-view union; runner sends a
-# subset, server matches by name) ──────────────────────────────────
-ALLEGRO_VIEW_KEYS = [f"camera_{i}" for i in range(12)]
-
-# ── Wire contract version advertised on the websocket handshake ────
-WIRE_CONTRACT_VERSION = 1
-
-
-def _patch_wan_tuned_state_dict_prefix() -> None:
-    """Auto-detect Lightning ckpt prefix when loading WAN tuned weights."""
-    from vera.video_model.algorithms.wan.wan_t2v import WanTextToVideo, _load_checkpoint_weights_only
-
-    def _load_tuned_state_dict(self, prefix: str | None = None):
-        ckpt = _load_checkpoint_weights_only(
-            self.cfg.model.tuned_ckpt_path, mmap=True, map_location="cpu"
-        )
-        sd = ckpt["state_dict"]
-        for try_prefix in ("model.model.", "model."):
-            filtered = {
-                k[len(try_prefix):]: v
-                for k, v in sd.items()
-                if k.startswith(try_prefix)
-            }
-            if filtered:
-                logging.info(
-                    f"[wan_t2v] loaded {len(filtered)} weights from "
-                    f"{self.cfg.model.tuned_ckpt_path} via prefix '{try_prefix}'"
-                )
-                del ckpt
-                _gc.collect()
-                return filtered
-        del ckpt
-        _gc.collect()
-        raise RuntimeError(
-            f"No keys matching 'model.model.' or 'model.' prefix found in "
-            f"{self.cfg.model.tuned_ckpt_path}; cannot load WAN weights"
-        )
-
-    WanTextToVideo._load_tuned_state_dict = _load_tuned_state_dict
+# ── Allegro camera views (the three cameras of the simulated hand, in the
+# width-concat order the runner sends them) ─────────────────────────
+ALLEGRO_VIEW_KEYS = ["camera_0", "camera_1", "camera_2"]
 
 
 def build_policy(
     device: torch.device,
     algo_config_path: str | None = None,
     flow_planner_data_root: str | None = None,
-    dynamics_run_id: str = DEFAULT_DYNAMICS_RUN_ID,
+    dynamics_run_id: str | None = DEFAULT_DYNAMICS_RUN_ID,
     text_conditioning: str | None = None,
     sample_steps_override: int | None = None,
     lang_guidance_override: float | None = None,
@@ -131,124 +84,65 @@ def build_policy(
     n_action_steps: int = 8,
     control_view_keys: list[str] | None = None,
 ) -> MotionPolicyAllegro:
-    algo_config_path = algo_config_path or str(DEFAULT_WAN_ALGO_CONFIG_PATH)
-    flow_planner_data_root = flow_planner_data_root or str(
-        DEFAULT_FLOW_PLANNER_DATA_ROOT
+    faulthandler.enable(all_threads=True)
+    if not algo_config_path:
+        raise ValueError("the Allegro server needs --algo-config, the planner's algo_config.yaml")
+    flow_planner_data_root = flow_planner_data_root or default_flow_planner_data_root(
+        algo_config_path
     )
 
-    wan_cfg = OmegaConf.create(
-        _load_algorithm_config_from_path(algo_config_path)
-    )
-    wan_algo_cfg = wan_cfg.algorithm
-    wan_stride = int(wan_algo_cfg.vae.stride[0])
-    wan_n_latent = int(wan_algo_cfg.diffusion_forcing.N)
-    wan_m_latent = int(wan_algo_cfg.diffusion_forcing.M)
+    wan = load_wan_planner_config(algo_config_path)
 
-    yaml_sample_steps = int(getattr(wan_algo_cfg, "sample_steps", DIFFUSION_SAMPLING_TIMESTEPS))
-    yaml_lang_g = float(getattr(wan_algo_cfg, "lang_guidance", 0.0))
-    yaml_hist_g = float(getattr(wan_algo_cfg, "hist_guidance", 0.0))
-    eff_sample_steps = (
-        sample_steps_override if sample_steps_override is not None else yaml_sample_steps
+    eff_sample_steps, yaml_sample_steps = resolve_sample_steps(
+        wan, sample_steps_override, DIFFUSION_SAMPLING_TIMESTEPS
     )
-    eff_lang_g = (
-        lang_guidance_override if lang_guidance_override is not None else yaml_lang_g
+    guidance = apply_guidance_overrides(
+        wan, algo_config_path, lang_guidance_override, hist_guidance_override
     )
-    eff_hist_g = (
-        hist_guidance_override if hist_guidance_override is not None else yaml_hist_g
-    )
+    algo_config_path = guidance.algo_config_path
 
-    if (eff_lang_g != yaml_lang_g) or (eff_hist_g != yaml_hist_g):
-        OmegaConf.update(wan_cfg, "algorithm.lang_guidance", eff_lang_g, merge=True)
-        OmegaConf.update(wan_cfg, "algorithm.hist_guidance", eff_hist_g, merge=True)
-        import tempfile
-        tmp = tempfile.NamedTemporaryFile(suffix=".yaml", delete=False)
-        tmp.close()
-        OmegaConf.save(wan_cfg.algorithm, tmp.name)
-        algo_config_path = tmp.name
-        print(
-            f"[runtime override] wrote {algo_config_path}: "
-            f"lang_guidance={eff_lang_g} (yaml {yaml_lang_g}), "
-            f"hist_guidance={eff_hist_g} (yaml {yaml_hist_g})"
-        )
+    context_pixel_frames, context_source = resolve_context_pixel_frames(wan, 2)
 
-    required_pixel_frames = 1 + (wan_n_latent - 1) * wan_stride
-    future_pixel_frames = wan_m_latent * wan_stride
-
-    legacy_context_default = 1 + 2 * wan_stride
-    _ctx_field = OmegaConf.select(
-        wan_algo_cfg,
-        "inference.context_pixel_frames",
-        default=None,
-    )
-    if _ctx_field is None:
-        context_pixel_frames = legacy_context_default
-        context_source = f"legacy default (1 + 2*stride = {legacy_context_default})"
-    else:
-        context_pixel_frames = int(_ctx_field)
-        context_source = "yaml inference.context_pixel_frames"
-
-    policy_action_chunk_horizon = future_pixel_frames
+    policy_action_chunk_horizon = wan.future_pixel_frames
     policy_n_action_steps = int(n_action_steps)
 
+    _env_views = os.environ.get("VERA_ALLEGRO_CONTROL_VIEWS")
+    if _env_views:
+        control_view_keys = [v.strip() for v in _env_views.split(",") if v.strip()]
     resolved_view_keys = list(control_view_keys) if control_view_keys else ALLEGRO_VIEW_KEYS
 
-    print(
-        f"WAN budget: N={wan_n_latent}, M={wan_m_latent}, stride={wan_stride}\n"
+    logging.info(
+        f"WAN budget: N={wan.n_latent}, M={wan.m_latent}, stride={wan.stride}\n"
         f"  context_frames={context_pixel_frames}  [source: {context_source}; "
-        f"max trained={required_pixel_frames}]\n"
-        f"  future_frames={future_pixel_frames}\n"
+        f"max trained={wan.required_pixel_frames}]\n"
+        f"  future_frames={wan.future_pixel_frames}\n"
         f"  action_chunk_horizon={policy_action_chunk_horizon}, "
         f"n_action_steps={policy_n_action_steps}\n"
         f"  sample_steps={eff_sample_steps}  "
         f"[yaml={yaml_sample_steps}, override={sample_steps_override}]\n"
-        f"  lang_guidance={eff_lang_g}\n"
-        f"  hist_guidance={eff_hist_g}\n"
+        f"  lang_guidance={guidance.lang_guidance}\n"
+        f"  hist_guidance={guidance.hist_guidance}\n"
         f"  alltracker_temporal_stride={max(1, int(alltracker_temporal_stride))}\n"
         f"  motion_plan_scale={motion_plan_scale}\n"
         f"  control_view_keys={resolved_view_keys}\n"
         f"  dynamics_run_id={dynamics_run_id}"
     )
 
-    motion_planner_cfg = PlannerCfg(
-        ckpt=None,
-        ckpt_path=None,
-        algorithm_config_path=algo_config_path,
-        diffusion_sampling_timesteps=eff_sample_steps,
-        flow_planner_data_root=flow_planner_data_root,
-        tracker_backend=tracker_backend,
-        tracker_enabled=True,
-        tracker_return_visualization=True,
-        alltracker_enabled=True,
-        alltracker_return_visualization=True,
-        alltracker_chunk_size=None,
-        alltracker_rate=2,
-        alltracker_query_frame=0,
-        alltracker_inference_iters=4,
-        alltracker_conf_thr=0.6,
-        alltracker_bkg_opacity=0.0,
+    motion_planner_cfg = wan_planner_cfg(
+        algo_config_path,
+        eff_sample_steps,
+        flow_planner_data_root,
+        tracker_backend,
         alltracker_temporal_stride=max(1, int(alltracker_temporal_stride)),
         cotracker_grid_size=cotracker_grid_size,
         megaflow_model_name=megaflow_model_name,
         megaflow_num_reg_refine=megaflow_num_reg_refine,
     )
-
-    dynamics_model_cfg = DynamicsCfg(
-        ckpt=ModelCheckpoint(
-            entity=DYNAMICS_ENTITY,
-            project=DYNAMICS_PROJECT,
-            run_id=dynamics_run_id,
-            option="latest",
-            force_redownload=False,
-        ),
+    dynamics_model_cfg = local_or_wandb_dynamics_cfg(
+        DEFAULT_DYNAMICS_CKPT, DYNAMICS_ENTITY, DYNAMICS_PROJECT, dynamics_run_id,
+        label="ALLEGRO", env_var="VERA_ALLEGRO_DYNAMICS_CKPT",
     )
-
-    controller_cfg = ControllerCfg(
-        lam=0.0,
-        clip_du=10000.0,
-        action_scale=1.0,
-        smoothing=0.0,
-        weight_flow_thresh=0.0,
-    )
+    controller_cfg = wan_controller_cfg()
 
     cfg = MotionPolicyAllegroCfg(
         name="motion_policy_allegro",

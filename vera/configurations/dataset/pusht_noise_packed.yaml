@@ -15,12 +15,12 @@ state_q_max:
 action_normalization_mode: symmetric_percentile
 action_percentile: 90.0
 # action_abs_scale folds TWO per-channel factors into one divisor so vera's
-# generic QposDeltaAction reproduces the internal noise action model exactly
+# generic QposDeltaAction reproduces the action model of the released pusht-idm's training exactly
 # (max deviation < 1e-8, verified against a reference implementation):
-#   (1) the raw p90 |du| stats of the internal model's output
+#   (1) the raw p90 |du| stats of that model's output
 #       [1.984997987747195, 2.0815593004226693], and
 #   (2) (state_q_max - state_q_min) / 2 per channel — the state -> [-1, 1]
-#       min-max normalization the internal model applies BEFORE the delta,
+#       min-max normalization that model applies BEFORE the delta,
 #       which QposDeltaAction (raw-state finite difference) does not.
 # I.e. abs_scale[c] = p90[c] * (q_max[c] - q_min[c]) / 2; the training-time du is
 # (q[t+1]-q[t]) * du_scale / abs_scale = (norm(q[t+1])-norm(q[t])) * du_scale / p90.

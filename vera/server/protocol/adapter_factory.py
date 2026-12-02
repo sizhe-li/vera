@@ -1,17 +1,19 @@
-"""Per-embodiment adapter factory + swap-to-omni hook.
+"""Per-embodiment adapter factory.
 
-``make_adapter(embodiment=...)`` builds the production two-stage policy for one embodiment
-(DROID FR3 or Allegro hand), reads its on-the-wire metadata, and wraps it in a
+``make_adapter(embodiment=...)`` builds the two-stage policy for one embodiment
+(DROID, Allegro, MimicGen or PushT), reads its on-the-wire metadata, and wraps it in a
 ``VeraPolicyAdapter`` ready to hand to ``WebsocketPolicyServer``. Each embodiment carries its
-own WAN planner ckpt (via ``algo_config_path``) and jacobian/IDM ckpt (via ``dynamics_run_id``).
+own planner ckpt (via ``algo_config_path``) and jacobian/IDM ckpt (a local checkpoint, or a W&B
+run via ``dynamics_run_id``).
 
-Swapping the planner to the omni model is **one argument**: pass ``algo_config_path=<omni
-algo_config.yaml>`` (and, if it ships its own IDM, ``dynamics_run_id=<omni-idm>``). Nothing
-else changes — the adapter/transport are model-agnostic. See SERVER_PROTOCOL_SPEC.md §7.
+Swapping the planner, e.g. to the cross-embodiment omni-wan, is **one argument**: pass
+``algo_config_path=<its algo_config.yaml>`` (and, if it comes with its own IDM,
+``dynamics_run_id=<IDM run id>``). Nothing else changes — the adapter/transport are
+model-agnostic.
 
     from vera.server.protocol.adapter_factory import make_adapter
     adapter = make_adapter("droid", text="pick up the red block")          # per-embodiment WAN
-    adapter = make_adapter("droid", algo_config_path=OMNI_ALGO_CONFIG)      # <- swap to omni
+    adapter = make_adapter("droid", algo_config_path=OTHER_ALGO_CONFIG)    # <- swap the planner
 """
 from __future__ import annotations
 
@@ -28,13 +30,12 @@ _REPO_DIR = str(Path(__file__).resolve().parents[3])
 
 @dataclasses.dataclass(frozen=True)
 class _EmbodimentSpec:
-    builder_module: str          # module exposing build_policy(device, ...) + _patch fn
+    builder_module: str          # module exposing build_policy(device, ...)
     view_keys: List[str]         # width-concat order advertised to the controller
     proprio_keys: List[str]      # informational: what proprio the controller should send
     action_space: str            # default action_space label (overridden by wire meta if present)
     control_dt: float            # s/action — controller cadence (15 Hz -> 1/15)
-    is_causal: bool              # AR (KV-cache) vs bidirectional planner — informational
-    needs_patch: bool = True     # call the module's WAN-prefix patch before building
+    is_causal: bool              # causal vs bidirectional planner — informational
 
 
 # DROID FR3 (native du) and Allegro hand. Both build_policy() share the same core kwargs and
@@ -50,13 +51,13 @@ _EMBODIMENTS: Dict[str, _EmbodimentSpec] = {
     ),
     "allegro": _EmbodimentSpec(
         builder_module="vera.server.start_server_allegro",
-        view_keys=[f"camera_{i}" for i in range(12)],
+        view_keys=["camera_0", "camera_1", "camera_2"],
         proprio_keys=["q_robot"],
         action_space="joint_position",
         control_dt=1.0 / 15.0,
         is_causal=False,
     ),
-    # MIMICGEN sim: omni WAN planner + mimicgen Jacobian (MotionPolicyGripper). 2 views
+    # MIMICGEN sim: cross-embodiment WAN planner + mimicgen Jacobian (MotionPolicyGripper). 2 views
     # (agentview + wrist), context padded 256->576 black-right by the policy. eef-delta actions.
     "mimicgen": _EmbodimentSpec(
         builder_module="vera.server.start_server_mimicgen",
@@ -67,8 +68,8 @@ _EMBODIMENTS: Dict[str, _EmbodimentSpec] = {
         is_causal=False,
     ),
     # PUSHT sim: DFoT planner + Jacobian IDM (gripperless base MotionPolicy). Single image view,
-    # 2D position-delta du (no gripper -> gripper_dim_index=-1). LOCAL ckpts, no WAN prefix patch
-    # (needs_patch=False). The runner integrates du -> position-velocity (actions_vel_scale).
+    # 2D position-delta du (no gripper -> gripper_dim_index=-1). LOCAL ckpts. The runner
+    # integrates du -> position-velocity (actions_vel_scale).
     "pusht": _EmbodimentSpec(
         builder_module="vera.server.start_server_pusht",
         view_keys=["image"],
@@ -76,13 +77,61 @@ _EMBODIMENTS: Dict[str, _EmbodimentSpec] = {
         action_space="pos",
         control_dt=1.0 / 10.0,
         is_causal=False,
-        needs_patch=False,
     ),
 }
 
 
 def available_embodiments() -> List[str]:
     return sorted(_EMBODIMENTS)
+
+
+def _checkpoint_source(model_cfg: Any) -> str:
+    """Local checkpoint, wandb run or algorithm config that a PlannerCfg / DynamicsCfg loads."""
+    if getattr(model_cfg, "ckpt_path", None):
+        return str(Path(model_cfg.ckpt_path).resolve())
+    ckpt = getattr(model_cfg, "ckpt", None)
+    if ckpt is not None:
+        return f"{ckpt.entity}/{ckpt.project}/{ckpt.run_id}"
+    return str(getattr(model_cfg, "algorithm_config_path", None) or "")
+
+
+def _idm_label(dynamics_cfg: Any) -> str:
+    """Handshake label of the IDM: the bundle folder of a local checkpoint, else the W&B run id."""
+    if getattr(dynamics_cfg, "ckpt_path", None):
+        return Path(dynamics_cfg.ckpt_path).resolve().parent.name
+    ckpt = getattr(dynamics_cfg, "ckpt", None)
+    return str(ckpt.run_id) if ckpt is not None else ""
+
+
+def _built_tracker_backend(policy: Any) -> Optional[str]:
+    """Backend of the tracker the planner runs on its videos, or None for planners without one."""
+    planner = getattr(policy, "motion_planner", None)
+    tracker_backend = getattr(planner, "motion_tracker_backend", None)
+    return tracker_backend() if tracker_backend is not None else None
+
+
+def _optional(value: Any, kind: Any) -> Any:
+    return None if value is None else kind(value)
+
+
+def _solve_settings(policy: Any) -> Dict[str, Any]:
+    """Settings of the builder that change the actions: the planner's guidance scales, the
+    planned steps per replan, the plan scale, the control views and the solve's settings."""
+    policy_cfg = getattr(policy, "cfg", None)
+    planner = getattr(policy, "motion_planner", None)
+    guidance_target = getattr(planner, "_model", planner)
+    controller = getattr(policy_cfg, "controller", None)
+    views = getattr(policy_cfg, "control_view_keys", None)
+    settings = {
+        "action_chunk_horizon": _optional(getattr(policy_cfg, "action_chunk_horizon", None), int),
+        "lang_guidance": _optional(getattr(guidance_target, "lang_guidance", None), float),
+        "hist_guidance": _optional(getattr(guidance_target, "hist_guidance", None), float),
+        "motion_plan_scale": _optional(getattr(policy_cfg, "motion_plan_scale", None), float),
+        "control_view_keys": None if views is None else [str(view) for view in views],
+    }
+    for key in ("lam", "action_scale", "clip_du", "smoothing", "weight_flow_thresh"):
+        settings[key] = _optional(getattr(controller, key, None), float)
+    return settings
 
 
 def _build_server_config(
@@ -95,6 +144,7 @@ def _build_server_config(
     needs_prompt: bool,
     run_dir: str,
     action_horizon: int,
+    static_context_anneal: bool = False,
 ) -> VeraServerConfig:
     """Translate the policy's on-the-wire metadata into the declared VeraServerConfig.
 
@@ -106,6 +156,9 @@ def _build_server_config(
     meta = policy.get_wire_metadata()
     action_dim = int(meta.get("dim_u") or len(meta.get("action_abs_scale", [])) or 8)
     abs_scale = [float(x) for x in meta.get("action_abs_scale", [])]
+    policy_cfg = getattr(policy, "cfg", None)
+    planner_cfg = getattr(policy_cfg, "motion_planner", None)
+    planner = _checkpoint_source(planner_cfg)
     return VeraServerConfig.from_runtime(
         repo_dir=_REPO_DIR,
         run_dir=run_dir,
@@ -124,9 +177,16 @@ def _build_server_config(
         action_abs_scale=abs_scale,
         gripper_dim_index=int(meta.get("gripper_dim_index", -1)),
         embodiment=embodiment,
-        planner_model=planner_model,
+        planner_model=planner_model or planner,
         idm_model=idm_model,
         is_causal=spec.is_causal,
+        planner=planner,
+        idm=_checkpoint_source(getattr(policy_cfg, "dynamics_model", None)),
+        tracker_built=_built_tracker_backend(policy),
+        sample_steps=getattr(planner_cfg, "diffusion_sampling_timesteps", None),
+        n_action_steps=getattr(policy_cfg, "n_action_steps", None),
+        static_context_anneal=static_context_anneal,
+        **_solve_settings(policy),
     )
 
 
@@ -134,18 +194,19 @@ def make_adapter(
     embodiment: str,
     *,
     device: Any = None,
-    algo_config_path: Optional[str] = None,     # <- per-embodiment WAN, or OMNI algo_config.yaml
-    dynamics_run_id: Optional[str] = None,      # jacobian/IDM ckpt (wandb run id)
+    algo_config_path: Optional[str] = None,     # <- planner algo_config.yaml (per-embodiment default)
+    dynamics_run_id: Optional[str] = None,      # jacobian/IDM W&B run id, used without a local ckpt
     text: Optional[str] = None,
     sample_steps: Optional[int] = None,
     action_horizon: int = 10,                   # deploy chunk size (actions/call); user default 10
     run_dir: str = "",
+    static_context_anneal: bool = False,        # adapter option, see VeraPolicyAdapter
     **build_kwargs: Any,
 ) -> VeraPolicyAdapter:
-    """Build the production policy for ``embodiment`` and wrap it in a VeraPolicyAdapter.
+    """Build the policy for ``embodiment`` and wrap it in a VeraPolicyAdapter.
 
-    ``algo_config_path`` selects the WAN planner ckpt — point it at the omni algo_config.yaml to
-    swap to the omni model with no other change. ``action_horizon`` is the chunk the controller
+    ``algo_config_path`` selects the planner ckpt — point it at another planner's
+    algo_config.yaml to swap models with no other change. ``action_horizon`` is the chunk the controller
     plays per call (default 10 @ 15 Hz); the planner still predicts its full future budget and we
     execute the first ``action_horizon`` actions. Extra ``build_kwargs`` pass straight to the
     embodiment's ``build_policy`` (e.g. ``tracker_backend``, ``lang_guidance_override``).
@@ -161,14 +222,10 @@ def make_adapter(
         import torch
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
-    # Apply the module's WAN tuned-state-dict prefix patch (auto-detects model.model. vs model.)
-    if spec.needs_patch and hasattr(mod, "_patch_wan_tuned_state_dict_prefix"):
-        mod._patch_wan_tuned_state_dict_prefix()
-
     policy = mod.build_policy(
         device,
         algo_config_path=algo_config_path,
-        dynamics_run_id=dynamics_run_id or mod.DEFAULT_DYNAMICS_RUN_ID,
+        dynamics_run_id=dynamics_run_id or getattr(mod, "DEFAULT_DYNAMICS_RUN_ID", None),
         text_conditioning=text,
         sample_steps_override=sample_steps,
         **build_kwargs,
@@ -183,22 +240,21 @@ def make_adapter(
     if policy_n_action_steps:
         action_horizon = max(1, min(int(action_horizon), int(policy_n_action_steps)))
 
-    # Advertise the IDM the module actually resolved: modules that define a local-checkpoint
-    # default (DEFAULT_DYNAMICS_CKPT) load it directly when the file exists, so label the
-    # handshake with that checkpoint's bundle directory name instead of a run id.
-    local_idm_ckpt = getattr(mod, "DEFAULT_DYNAMICS_CKPT", None)
-    if local_idm_ckpt and Path(local_idm_ckpt).exists():
-        idm_label = Path(local_idm_ckpt).resolve().parent.name
-    else:
-        idm_label = str(dynamics_run_id or mod.DEFAULT_DYNAMICS_RUN_ID)
+    # Advertise the IDM the builder actually resolved: a local checkpoint is labelled with its
+    # bundle directory name, a W&B checkpoint with its run id.
+    idm_label = _idm_label(getattr(getattr(policy, "cfg", None), "dynamics_model", None))
 
     config = _build_server_config(
         policy, spec,
         embodiment=embodiment,
-        planner_model=str(algo_config_path or "default-wan"),
+        planner_model=str(algo_config_path or ""),
         idm_model=idm_label,
         needs_prompt=text is not None,
         run_dir=run_dir,
         action_horizon=action_horizon,
+        static_context_anneal=static_context_anneal,
     )
-    return VeraPolicyAdapter(policy, config, default_execute_horizon=action_horizon)
+    return VeraPolicyAdapter(
+        policy, config, default_execute_horizon=action_horizon,
+        static_context_anneal=static_context_anneal,
+    )

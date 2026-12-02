@@ -1,18 +1,14 @@
 """Weighted multi-source mixture over vera ``VideoModelDataset`` subsets.
 
-Reduced, self-contained port of flow-planner ``datasets/mixture.py``: an
-``IterableDataset`` that routes each draw to one subset by weight (absolute =
+An ``IterableDataset`` that routes each draw to one subset by weight (absolute =
 constant per-subset probability, relative = ×len(subset)), with conditional
 outer-field propagation honoring ``propagate_skip`` (combined_4env skips ``width``
 and ``pad_views_to`` so each subset keeps its native value). Each subset is a
 ``VideoModelDataset`` built by ``registry.build_dataset`` from its own cfg node, so
 every sample already carries the WAN contract (``videos``/``prompts``/
-``src_n_frames``/``has_bbox``/``bbox_render``/``task_class``). NO ``import okto`` /
-``import flow_planner``.
+``src_n_frames``/``has_bbox``/``bbox_render``/``task_class``).
 
-Cf. flow-planner mixture.py lines 65-179. The OpenX/dummy/etc. subset classes are
-intentionally dropped — vera's mixture only mixes the 4 robot embodiments built
-through the unified core.
+Only the robot embodiments built through the unified core can be mixed.
 """
 
 from __future__ import annotations
@@ -29,9 +25,8 @@ except Exception:  # pragma: no cover
     IterableDataset = object  # type: ignore
 
 
-# Fields forwarded from the outer (mixture) cfg to each subset cfg, mirroring
-# flow-planner mixture.py's ``propagated_fields`` (minus latent/embed-only ones we
-# do not load). A field is forwarded only when (a) it is set (not None) on the outer
+# Fields forwarded from the outer (mixture) cfg to each subset cfg. A field is
+# forwarded only when (a) it is set (not None) on the outer
 # cfg and (b) it is not in ``propagate_skip`` — so combined_4env keeps per-subset
 # native ``width``/``pad_views_to`` while sharing ``n_frames``/``pad_to_width``.
 _PROPAGATED_FIELDS = [
@@ -52,9 +47,12 @@ def _get(cfg: Any, key: str, default: Any = None) -> Any:
 class MixtureDataset(IterableDataset):
     """Fault-tolerant weighted mixture of ``VideoModelDataset`` subsets.
 
-    The cfg layout matches flow-planner: subset cfgs live under ``subset/<name>``
-    keys, ``training``/``validation`` carry ``weight_type`` + per-subset ``weight``,
+    Subset cfgs live under ``subset/<name>`` keys, ``training``/``validation`` carry ``weight_type`` + per-subset ``weight``,
     and ``propagate_skip`` lists outer fields NOT to forward.
+
+    A sample that raises is skipped and counted per subset in ``skipped`` (out of
+    ``drawn``). The counts are printed every ``skip_log_every`` draws (default 1000)
+    while any sample was skipped, and again when a new pass over the mixture starts.
     """
 
     def __init__(self, cfg: Any, split: str = "training"):
@@ -62,6 +60,7 @@ class MixtureDataset(IterableDataset):
         self.cfg = cfg
         self.split = split
         self.debug = bool(_get(cfg, "debug", False))
+        self.skip_log_every = int(_get(cfg, "skip_log_every", 1000))
         if split == "all":
             raise ValueError("split cannot be 'all' for MixtureDataset")
 
@@ -94,7 +93,7 @@ class MixtureDataset(IterableDataset):
             # not only via the WAN data-module's external set_struct workaround.
             if OmegaConf.is_config(scfg):
                 OmegaConf.set_struct(scfg, False)
-            # Conditional outer-field propagation (flow-planner mixture.py 103-108).
+            # Conditional outer-field propagation (see _PROPAGATED_FIELDS).
             for field in _PROPAGATED_FIELDS:
                 if field in propagate_skip:
                     continue
@@ -112,14 +111,29 @@ class MixtureDataset(IterableDataset):
         total = sum(weight.values())
         self.normalized_weights = {k: v / total for k, v in weight.items()}
 
-        # cumsum routing table (flow-planner mixture.py 139-143).
+        # cumsum routing table: a uniform draw picks the first subset whose cumsum covers it.
         self.cumsum_weights: Dict[str, float] = {}
         acc = 0.0
         for k in self.subset_names:
             acc += self.normalized_weights[k]
             self.cumsum_weights[k] = acc
 
+        self.drawn: Dict[str, int] = {k: 0 for k in self.subset_names}
+        self.skipped: Dict[str, int] = {k: 0 for k in self.subset_names}
+
+    def _print_skipped(self) -> None:
+        if not any(self.skipped.values()):
+            return
+        counts = ", ".join(
+            f"{name} {self.skipped[name]}/{self.drawn[name]}" for name in self.subset_names
+        )
+        print(f"[MixtureDataset] {self.split}: skipped/drawn samples per subset: {counts}")
+
     def __iter__(self):
+        self._print_skipped()
+        self.drawn = {k: 0 for k in self.subset_names}
+        self.skipped = {k: 0 for k in self.subset_names}
+        n_draws = 0
         while True:
             rand = np.random.random()
             selected = self.subset_names[-1]
@@ -128,11 +142,17 @@ class MixtureDataset(IterableDataset):
                     selected = name
                     break
             ds = self.subsets[self.subset_names.index(selected)]
+            self.drawn[selected] += 1
+            n_draws += 1
+            if self.skip_log_every > 0 and n_draws % self.skip_log_every == 0:
+                self._print_skipped()
             try:
                 idx = np.random.randint(len(ds))
-                yield ds[idx]
-            except Exception as e:  # fault tolerant (flow-planner mixture.py 173-178)
+                sample = ds[idx]
+            except Exception as e:  # fault tolerant: skip the sample and draw again
                 if self.debug:
                     raise
+                self.skipped[selected] += 1
                 print(f"[MixtureDataset] error sampling from {selected}: {e}")
                 continue
+            yield sample

@@ -1,3 +1,4 @@
+import logging
 import tempfile
 from pathlib import Path
 from typing import Any, Tuple, cast
@@ -7,9 +8,11 @@ from omegaconf import DictConfig, OmegaConf
 
 from vera.datasets.normalization import resolve_action_normalization_mode
 from vera.utils.ckpt_utils import _DOWNLOADED_ROOT, download_checkpoint
+from vera.utils.paths import configuration_path
 
 from .motion_policy_types import ModelCheckpoint, PlannerCfg
 
+logger = logging.getLogger(__name__)
 
 def load_checkpoint(
     cfg: ModelCheckpoint,
@@ -117,22 +120,8 @@ def _summarize_normalization_metadata(meta: dict[str, Any]) -> str:
 
 
 def _default_wan_config_path() -> Path | None:
-    self_file = Path(__file__).resolve()
-    for base in [self_file.parents[3], self_file.parents[2], Path.cwd()]:
-        candidate = (
-            base
-            / "third_party"
-            / "flow-planner"
-            / "configurations"
-            / "algorithm"
-            / "wan_t2v.yaml"
-        )
-        if candidate.exists():
-            return candidate
-    cwd_candidate = Path.cwd() / "configurations" / "algorithm" / "wan_t2v.yaml"
-    if cwd_candidate.exists():
-        return cwd_candidate
-    return None
+    candidate = configuration_path("algorithm/wan_t2v.yaml")
+    return candidate if candidate.is_file() else None
 
 
 def _load_algorithm_config_from_path(path: str | Path) -> dict:
@@ -247,6 +236,12 @@ def _infer_wan_model_config_from_checkpoint(ckpt_path: Path):
 
 
 def _resolve_flow_planner_paths(cfg: DictConfig, root: Path) -> None:
+    """Make the relative checkpoint paths of a WAN algo config absolute.
+
+    A relative path is read against ``root`` (the builders pass the algo config's folder); when no
+    file is there but one exists relative to the current folder, as for a relative
+    ``${oc.env:...}`` value, that one is used.
+    """
     path_keys = [
         "algorithm.text_encoder.ckpt_path",
         "algorithm.vae.ckpt_path",
@@ -259,13 +254,16 @@ def _resolve_flow_planner_paths(cfg: DictConfig, root: Path) -> None:
         try:
             value = OmegaConf.select(cfg, key)
             if isinstance(value, str) and value and not Path(value).is_absolute():
-                OmegaConf.update(cfg, key, str((root / value).resolve()), merge=True)
+                candidate = root / value
+                if not candidate.exists() and Path(value).exists():
+                    candidate = Path(value)
+                OmegaConf.update(cfg, key, str(candidate.resolve()), merge=True)
         except Exception:
             pass
 
 
 def _is_wan_motion_planner(name: str | None) -> bool:
-    return name in ("wan_t2v", "wan_i2v", "wan_ar_df", "wan_ar_tf")
+    return name in ("wan_t2v", "wan_i2v")
 
 
 def _apply_wan_planner_overrides(
@@ -412,7 +410,7 @@ def _resolve_planner_checkpoint_and_config(
                 model_cfg = {}
             algo["model"] = {**model_cfg, **inferred}
             if verbose:
-                print(
+                logger.info(
                     "Inferred WAN model from checkpoint: "
                     f"dim={inferred['dim']}, in_dim={inferred['in_dim']}, "
                     f"num_layers={inferred.get('num_layers')}, "

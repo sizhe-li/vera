@@ -33,21 +33,25 @@ wandb/
 .idea/
 .vscode/
 
-# debug sweep scratch
-_sweep_out/
-_sweep_mimicgen.sh
+# Run outputs and downloaded checkpoints.
 outputs/
-slurm_logs/
 examples/droid_demo_videos/
 examples/outputs/
 examples/logs/
 vera-ckpts/
-.venv_pusht_eval/
 
-# PushT reproduction: ship the viewer + flattened videos + merged episode
-# data; keep the raw per-shard scratch (internal absolute paths, staging
-# noise) out.
+# Download, tracker and result folders created by the commands in the docs.
+/vera-data/
+/third_party/
+/.hf-cli/
+/results/
+
+# PushT reproduction: ship the viewer, the videos and the merged episode
+# files, not the per-shard and intermediate result files.
 examples/results/*shard*.jsonl
 examples/results/wide_aligned_repro_v1.jsonl
 examples/results/wide_aligned_repro_video.jsonl
 !examples/results/videos/*.mp4
+
+# Small seeded synthetic regression fixtures (no user data or model checkpoints).
+!tests/fixtures/*.pt

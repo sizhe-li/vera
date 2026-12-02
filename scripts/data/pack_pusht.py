@@ -6,8 +6,9 @@ selected with ``--dataset-type``:
 
 * ``pusht`` (default) -> ``pusht-packed/`` (206 human-teleop episodes, ~1.9 GB) —
   the dataset `config_pusht_vggt_fusion_jacobian` trains on.
-* ``pusht_noise``     -> ``pusht-noise-packed/`` (18,685 random-exploration
-  episodes, ~61 GB) — the large IDM pretraining / data-efficiency-ablation set.
+* ``pusht_noise``     -> ``pusht-noise-packed/`` (18,685 DINO-WM episodes that
+  replay expert trajectories with added noise, ~61 GB) — the training set of
+  `config_pusht_dpt_jacobian` and of the released `pusht-idm`.
 
 **Downloading the hosted folders is the recommended path** (see TRAINING.md, "Get
 the training data (PushT)"); run this script only to regenerate a pack from
@@ -51,15 +52,12 @@ frames (``frame_{i:06d}_view_00``), MegaFlow optical flow quantized with the
 (``traj_*``), and a JSON metadata blob (``__packed_episode_metadata__``). After
 packing, the script writes ``format_manifest.json`` and a rich ``index.json``
 (shard-relative NPZ paths + inlined per-episode metadata) — everything
-``vera.datasets.core`` (PackedSource / PackedViewLoader) needs. The internal
-``metadata_cache.json`` shipped alongside earlier packs is a legacy cache the
-public loader ignores; it is not emitted here.
+``vera.datasets.core`` (PackedSource / PackedViewLoader) needs. Some hosted packs
+also hold a ``metadata_cache.json``; the loader ignores it and it is not emitted here.
 
 Optical flow requires **MegaFlow** and a **CUDA GPU** (a full 206-episode pack is
 a few GPU-hours; everything else runs on CPU). MegaFlow is imported lazily — the
-script imports and runs ``--help`` without it — and is the same backend the PushT
-serving recipe selects via ``VERA_PUSHT_TRACKER_BACKEND=megaflow``
-(docs/PUSHT_REPRODUCTION.md). Install it from
+script imports and runs ``--help`` without it. Install it from
 `github.com/cvg/megaflow <https://github.com/cvg/megaflow>`_::
 
     pip install git+https://github.com/cvg/megaflow.git
@@ -87,9 +85,8 @@ Examples::
 
 Preemption-safe: atomic NPZ writes (temp file + rename), already-written
 episodes are skipped on restart, and SIGTERM finishes the current episode before
-exiting. The packing logic is transplanted unchanged from the internal
-multi-embodiment generator (only the PushT path is kept); the writer + codecs
-live in ``vera.utils.droid_packed_format``.
+exiting. This is the packer that produced the hosted PushT packs; the writer +
+codecs live in ``vera.datasets.core.flow_codec``.
 """
 
 from __future__ import annotations
@@ -128,8 +125,8 @@ except ImportError:  # pragma: no cover - dependency-free environments
             return sorted(iterable, key=_natural_key)
         return sorted(iterable, key=lambda item: _natural_key(key(item)))
 
-# Packed-NPZ writer + codecs — shipped with vera (vera/utils/droid_packed_format.py).
-from vera.utils.droid_packed_format import (
+# Packed-NPZ writer + codecs — shipped with vera (vera/datasets/core/flow_codec.py).
+from vera.datasets.core.flow_codec import (
     DEFAULT_RGB_CODEC,
     DEFAULT_RGB_QUALITY,
     PackedEpisodeMetadata,
@@ -162,11 +159,41 @@ signal.signal(signal.SIGTERM, _sigterm_handler)
 
 
 # ============================================================================
-# PushT adapter — episode discovery + trajectory loading from the replay zarr
+# Episode discovery shared by the PushT adapters
 # ============================================================================
 
 
-class PushTAdapter:
+class PushTEpisodeDirAdapter:
+    """Rendered episode dirs (one ``<view>_rgb.mp4`` per view) under the source root."""
+
+    def discover_episodes(self, source_root: Path) -> list[dict[str, str]]:
+        episode_dirs = natsorted(
+            [d for d in source_root.iterdir() if d.is_dir()],
+            key=lambda p: p.name,
+        )
+        return [
+            {"relative_path": d.name, "episode_id": d.name}
+            for d in episode_dirs
+        ]
+
+    def get_videos(self, ep_dir: Path, views: list[str]) -> dict[str, Path]:
+        videos: dict[str, Path] = {}
+        for view in views:
+            mp4 = ep_dir / f"{view}_rgb.mp4"
+            if mp4.exists():
+                videos[view] = mp4
+        return videos
+
+    def get_num_frames_from_trajectory(self, trajectory_arrays: dict[str, np.ndarray]) -> int:
+        return int(trajectory_arrays["state"].shape[0])
+
+
+# ============================================================================
+# PushT adapter — trajectory loading from the replay zarr
+# ============================================================================
+
+
+class PushTAdapter(PushTEpisodeDirAdapter):
     """Discovers rendered episode dirs and slices the global replay zarr.
 
     The zarr concatenates all episodes (``data/state``, split by
@@ -200,24 +227,6 @@ class PushTAdapter:
         self._episode_ends = np.asarray(self._zarr["meta"]["episode_ends"])
         self._joint_indices = joint_indices
 
-    def discover_episodes(self, source_root: Path) -> list[dict[str, str]]:
-        episode_dirs = natsorted(
-            [d for d in source_root.iterdir() if d.is_dir()],
-            key=lambda p: p.name,
-        )
-        return [
-            {"relative_path": d.name, "episode_id": d.name}
-            for d in episode_dirs
-        ]
-
-    def get_videos(self, ep_dir: Path, views: list[str]) -> dict[str, Path]:
-        videos: dict[str, Path] = {}
-        for view in views:
-            mp4 = ep_dir / f"{view}_rgb.mp4"
-            if mp4.exists():
-                videos[view] = mp4
-        return videos
-
     def load_trajectory(self, ep_dir: Path, episode_id: str) -> dict[str, np.ndarray]:
         ep_idx = int(episode_id)
         start = 0 if ep_idx == 0 else int(self._episode_ends[ep_idx - 1])
@@ -233,16 +242,13 @@ class PushTAdapter:
             "q_max": self._q_max,
         }
 
-    def get_num_frames_from_trajectory(self, trajectory_arrays: dict[str, np.ndarray]) -> int:
-        return int(trajectory_arrays["state"].shape[0])
-
 
 # ============================================================================
 # PushT noise adapter — trajectory from the DINO-WM states.pth
 # ============================================================================
 
 
-class PushTNoiseAdapter:
+class PushTNoiseAdapter(PushTEpisodeDirAdapter):
     """Discovers rendered episode dirs and slices the DINO-WM ``states.pth``.
 
     ``states.pth`` is a single ``[N, T_max, 5]`` tensor (all N=18,685 episodes,
@@ -253,9 +259,8 @@ class PushTNoiseAdapter:
     (``dataset/pusht_noise_packed.yaml``) consumes. Nothing else is needed:
     unlike the standard PushT pack there is no external action stream.
 
-    Faithful transplant of the internal ``pusht_noise`` packer adapter —
-    including the torch advanced-indexing form ``state[ep, :, [0, 1]]``, which
-    in torch keeps the ``[T, 2]`` layout of the released bytes.
+    The state slice uses the torch advanced-indexing form ``state[ep, :, [0, 1]]``,
+    which in torch keeps the ``[T, 2]`` layout of the released bytes.
     """
 
     def __init__(self, args: argparse.Namespace):
@@ -268,24 +273,6 @@ class PushTNoiseAdapter:
         self._q_max = state_ji.amax(dim=(0, 1)).float().numpy()
         self._joint_indices = joint_indices
 
-    def discover_episodes(self, source_root: Path) -> list[dict[str, str]]:
-        episode_dirs = natsorted(
-            [d for d in source_root.iterdir() if d.is_dir()],
-            key=lambda p: p.name,
-        )
-        return [
-            {"relative_path": d.name, "episode_id": d.name}
-            for d in episode_dirs
-        ]
-
-    def get_videos(self, ep_dir: Path, views: list[str]) -> dict[str, Path]:
-        videos: dict[str, Path] = {}
-        for view in views:
-            mp4 = ep_dir / f"{view}_rgb.mp4"
-            if mp4.exists():
-                videos[view] = mp4
-        return videos
-
     def load_trajectory(self, ep_dir: Path, episode_id: str) -> dict[str, np.ndarray]:
         ep_idx = int(episode_id)
         ji = self._joint_indices
@@ -295,9 +282,6 @@ class PushTNoiseAdapter:
             "q_min": self._q_min,
             "q_max": self._q_max,
         }
-
-    def get_num_frames_from_trajectory(self, trajectory_arrays: dict[str, np.ndarray]) -> int:
-        return int(trajectory_arrays["state"].shape[0])
 
 
 # ============================================================================
@@ -612,7 +596,7 @@ def _extract_npz_metadata(npz_path: Path) -> dict | None:
 def write_rich_index(output_root: Path) -> int:
     """Write the rich_v1 index.json: shard-relative NPZ paths with the per-episode
     metadata blob inlined (so the loader can skip per-NPZ I/O at discovery time).
-    Same schema/format as okto's ``build_packed_rich_index``."""
+    PackedSource reads this format (``{"episodes": [{"path": ...}, ...]}``)."""
     npz_paths = sorted(output_root.glob("shard_*/*.npz"))
     episodes = []
     for p in npz_paths:
@@ -683,7 +667,7 @@ def main() -> None:
                         choices=("pusht", "pusht_noise"),
                         help="'pusht' (default): human-teleop episodes, trajectory from the "
                              "replay zarr (--pusht-zarr-root). 'pusht_noise': DINO-WM "
-                             "random-exploration episodes, trajectory from "
+                             "noisy replays of expert trajectories, trajectory from "
                              "--pusht-noise-source/train/states.pth.")
     parser.add_argument("--source-root", type=Path, required=True,
                         help="Root of the rendered episodes (<root>/<episode_id>/00_rgb.mp4).")

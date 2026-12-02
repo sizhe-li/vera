@@ -1,0 +1,12 @@
+newmtl side_1
+map_Kd bright-cube.001.png
+newmtl side_2
+map_Kd bright-cube.002.png
+newmtl side_3
+map_Kd bright-cube.003.png
+newmtl side_4
+map_Kd bright-cube.004.png
+newmtl side_5
+map_Kd bright-cube.005.png
+newmtl side_6
+map_Kd bright-cube.006.png

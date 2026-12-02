@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=64", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -12,91 +12,87 @@ authors = [
     { name = "Sizhe Lester Li" },
 ]
 # Core deps shared by the unified dataset/config layer (import-light). The heavy
-# training/inference stacks are in the `video` / `idm` extras. Consolidated from
-# third_party/flow-planner/requirements.txt and project/okto requirements.
+# training/inference stacks are in the `video` / `idm` extras.
 dependencies = [
     "numpy>=1.24",
-    "torch==2.6.0",  # pinned: flash-attn wheels are ABI-tied to the torch build
+    # torch 2.6 (CUDA 12.4 wheels) or 2.7 (CUDA 12.8 wheels, needed on Blackwell GPUs).
+    # flash-attn wheels are ABI-tied to the torch build they were compiled for.
+    "torch>=2.6,<2.8",
     "omegaconf>=2.3",
     "hydra-core>=1.3",
     "einops",
-    "pyyaml",
-    # Imported at module scope by vera.{policy,idm,server} — without these a plain
-    # `pip install -e .` cannot `import vera.policy / vera.idm / vera.server`.
-    "jaxtyping",      # vera-wide tensor typing (18 modules)
+    # Imported at module scope by vera.policy, vera.models and vera.server; without these a plain
+    # `pip install -e .` cannot import them.
+    "jaxtyping",      # tensor type hints
     "dacite",         # dataclass config hydration
-    "huggingface-hub",  # checkpoint download path (ckpt_utils)
+    "huggingface-hub>=0.34,<1.0",  # checkpoint download path; diffusers 0.35 and transformers 4.x need <1.0
     "websockets",     # policy serving protocol
     "msgpack",        # policy serving protocol
-    "timm",           # IDM/VGGT backbone layers
-    "wandb",          # ckpt_utils does a module-top `import wandb`; core import chain needs it
+    "wandb",          # ckpt_utils and the training tasks that serving loads import it at module scope
+    "moviepy",        # wandb.Video encodes raw frames with moviepy and imageio
+    "imageio",        # vera.utils.logging_utils and vera.env_runner.pusht_runner
     "pillow",         # PIL — datasets/server/utils/env_runner image handling
-    "requests",       # http downloads (idm + video_model)
-    "roma",           # rotation math (utils)
-    "torchmetrics==1.4.0.post0",  # metrics (utils + idm); version matches the tested environment
-    "torch-fidelity", # torchmetrics' FID module imports it at module scope
-    "colorama",       # vera.utils.{logging,print_utils} import it at module scope
-    "mediapy",        # video IO — vera.policy.motion_policy_allegro + env_runner import it at module scope
-    "setuptools<81",  # DFoT imports pkg_resources, removed in setuptools>=81
-    "wandb-osh",      # offline wandb sync hook (utils + video_model)
-    "plotly",         # diagnostic plotting (utils)
-    "easydict",       # attr-dict configs (idm + video_model)
+    "torchmetrics==1.4.0.post0",  # vera.utils.logging_utils; version matches the tested environment
+    "torch-fidelity", # torchmetrics.image exports FrechetInceptionDistance only when it is installed
+    "colorama",       # vera.utils.print_utils imports it at module scope
+    "mediapy",        # video IO — vera.policy and vera.env_runner import it at module scope
+    "opencv-python",  # vera.server, vera.policy, vera.tracking and vera.env_runner import cv2
+    "scipy",          # rotations in vera.policy and vera.datasets
+    # PushT zarr replay buffers (vera.datasets, vera.eval.starts, scripts/data). Stable zarr 3 needs
+    # Python 3.11; on 3.10 the 3.0.0a5 pre-release is the tested one (vera.datasets.core.pusht_zarr
+    # patches its v2 Blosc decoding).
+    "zarr==3.0.0a5; python_version < '3.11'",
+    "zarr>=3.0,<4; python_version >= '3.11'",
 ]
 
 [project.optional-dependencies]
-# Video planner (WAN) side — from flow-planner/requirements.txt.
+# Video planner (WAN) side.
 video = [
-    "torchvision",
-    "pytorch-lightning>=2.5",
+    "torchvision>=0.21,<0.23",  # the releases built for torch 2.6 / 2.7
     "lightning>=2.5",
-    "transformers>=4.51",     # WAN text encoder; loads under both 4.51+ and 5.x releases
-    "diffusers>=0.34",
-    "accelerate>=1.1",
-    "deepspeed>=0.15",
-    "wandb",
-    "opencv-python",
+    "transformers>=4.51,<5",  # WAN text encoder; 5.x needs huggingface-hub 1.x
+    "diffusers==0.35.2",      # later releases need huggingface-hub 1.x
+    "accelerate>=1.1",        # lets diffusers' from_pretrained build WanModel without a random init
     "decord",
-    "imageio",
     "imageio-ffmpeg",
     "av",
-    "zarr>=3.0",
-    "pandas",
-    "scikit-learn",
-    "regex",                  # WAN tokenizer / text processing (video_model)
-    "pyzmq",                  # wan_t2v imports zmq at module scope (teacache serving path)
+    "regex",                  # WAN tokenizer
+    "ftfy",                   # WAN tokenizer
+    "rotary-embedding-torch", # DFoT U-Net attention
 ]
-# Jacobian IDM side — from okto requirements.
+# Jacobian IDM side.
 idm = [
-    "scipy",
-    "transforms3d",
-    "h5py",
-    "zarr>=3.0",
-    "mediapy",
-    "moviepy",
-    "proglog",                # moviepy progress logging backend; not always pulled in transitively
-    "pytorchvideo",
+    "lightning>=2.5",         # IDM training tasks, which serving also loads, and vera.main
+    "transformers>=4.51,<5",  # DPT and DINOv2 layers of the Jacobian IDMs
     "rerun-sdk",
     "tqdm",
     "matplotlib",
-    "wandb",
-    "openai-clip",            # CLIP image encoder (idm backbones; import name `clip`)
-    "lightning-utilities",    # lightning helpers (idm)
-    "rotary-embedding-torch", # rotary positional embeddings (idm)
-    # VGGT visual backbone for the Jacobian IDM (both MimicGen + PushT). Public repo,
-    # pip-installable; pulls the VGGT-1B weights from facebook/VGGT-1B on first use.
-    "vggt @ git+https://github.com/facebookresearch/vggt.git",
+    "lightning-utilities",    # vera.training.base
+    # VGGT visual backbone of the MimicGen and DROID Jacobian IDMs; pulls the VGGT-1B
+    # weights from facebook/VGGT-1B on first use.
+    "vggt @ git+https://github.com/facebookresearch/vggt.git@a288dd0f14786c93483e45524328726ab7b1b4ce",
 ]
 # Sim environments for the example notebooks + eval (MimicGen / PushT). robomimic/robosuite/mimicgen
 # carry their own MuJoCo assets, which is why they are an extra rather than core.
+# robomimic 0.5.0 is not on PyPI and pins diffusers 0.11.1, transformers 4.41.2 and
+# huggingface-hub 0.23.4, which conflict with the video extra. Install it separately without
+# its dependencies (README); its import-time dependencies are listed here.
 eval = [
     "gymnasium==0.29.1",
     "gym-pusht==0.1.5",
     "pymunk<7",               # gym-pusht 0.1.5 uses the pymunk 6 API; pymunk 7 renamed/removed it
-    "robomimic==0.5.0",
     "robosuite==1.4.1",
-    "mimicgen==1.0.0",
+    "mimicgen @ git+https://github.com/NVlabs/mimicgen.git@c0fbff22ba40060f05a917a80817f3f5c20731e7",
     "mujoco==3.5.0",
-    "imageio",
+    "h5py",                   # MimicGen datasets; robomimic and vera.env_runner.mimicgen_runner import it
+    "egl_probe>=1.0.1",       # robomimic selects the EGL render device with it; builds with CMake < 4
+    "psutil",
+    "termcolor",
+]
+# Allegro-Sim evaluation runner. The environment is the package in allegro_env/, installed
+# with `pip install -e ./allegro_env`, which brings its own requirements; see docs/ALLEGRO.md.
+allegro = [
+    "gymnasium==0.29.1",
 ]
 dev = ["pytest"]
 
@@ -104,9 +100,13 @@ dev = ["pytest"]
 include = ["vera*"]
 
 [tool.setuptools.package-data]
+"vera.configurations" = ["*.yaml", "**/*.yaml"]
+"vera.tracking" = ["bremm.png", "bremm.LICENSE"]
+"vera.server.vis" = ["dashboard.html"]
 "vera.env_runner.env_wrappers" = ["*.png"]
+"vera.eval" = ["data/*.json", "data/SHA256SUMS"]
 
+# A bare `python -m pytest` runs VERA's tests. The environment package in allegro_env/ has its
+# own tests, which need its installation (allegro_env/README.md).
 [tool.pytest.ini_options]
-markers = [
-    "slow: marks tests as slow / data-backed (deselect with '-m \"not slow\"')",
-]
+testpaths = ["tests"]

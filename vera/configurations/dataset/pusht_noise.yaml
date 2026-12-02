@@ -1,9 +1,9 @@
-# PushT random-exploration ("noise") dataset — base config.
+# PushT "noise" dataset — base config.
 #
-# 18,685 episodes of uniform-random pusher exploration from the DINO-WM PushT
-# dataset (Zhou et al., "DINO-WM"), re-rendered with gym-pusht at 504x504 and
-# packed into VERA's packed-NPZ format (see pusht_noise_packed.yaml for the
-# released pack + normalization stats).
+# 18,685 episodes from the DINO-WM PushT dataset (Zhou et al., "DINO-WM"),
+# which replays expert trajectories with added noise, re-rendered with
+# gym-pusht at 504x504 and packed into VERA's packed-NPZ format (see
+# pusht_noise_packed.yaml for the released pack + normalization stats).
 #
 # ACTIONS ARE SELF-CONTAINED: unlike the standard PushT set (whose command
 # actions live in pusht_cchi_v7_replay.zarr, read via dataset.pusht_zarr_root),
@@ -19,7 +19,6 @@ defaults:
 
 name: pusht
 robot_name: pusher
-dataset_type: noise
 root: ???
 overfit_idx: null
 
@@ -43,10 +42,8 @@ camera:
   views: ["00"]
   image_size: ["${dataset.resolution}", "${dataset.resolution}"]
 
-load_motion_tracks: false
 
 # Algorithm-facing
-save_dir: data/pusht_noise_placeholder
 max_frames: 5
 context_length: 2
 observation_shape: [5, "${dataset.resolution}", "${dataset.resolution}"]

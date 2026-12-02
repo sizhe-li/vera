@@ -2,6 +2,8 @@ from typing import Optional
 import os
 from omegaconf import OmegaConf
 
+from .paths import configuration_path
+
 
 def _dict_to_str(d: dict) -> str:
     """
@@ -36,6 +38,39 @@ def _yaml_to_cli(
     return cli
 
 
+def _config_name_from_argv(argv: list[str]) -> Optional[str]:
+    """
+    Return the value of `--config-name` / `-cn` if it is on the command line.
+    """
+    for i, arg in enumerate(argv):
+        for flag in ("--config-name", "-cn"):
+            if arg == flag and i + 1 < len(argv):
+                return argv[i + 1]
+            if arg.startswith(flag + "="):
+                return arg[len(flag) + 1 :]
+    return None
+
+
+def _default_dataset(config_path: str, config_name: str) -> Optional[str]:
+    """
+    Return the dataset chosen by the defaults list of a config, following the
+    configs it extends (for example `- config`) and `override /dataset: ...` entries.
+    """
+    dataset = None
+    defaults = OmegaConf.load(f"{config_path}/{config_name}.yaml").get("defaults")
+    for default in OmegaConf.to_container(defaults) if defaults is not None else []:
+        if isinstance(default, str):
+            name = default.lstrip("/")
+            if default != "_self_" and os.path.exists(f"{config_path}/{name}.yaml"):
+                dataset = _default_dataset(config_path, name) or dataset
+            continue
+        for key, value in default.items():
+            group = key.removeprefix("override ").strip().lstrip("/")
+            if group == "dataset":
+                dataset = value
+    return dataset
+
+
 def unwrap_shortcuts(
     argv: list[str],
     config_path: str,
@@ -45,12 +80,13 @@ def unwrap_shortcuts(
     Unwrap shortcuts by replacing them with commands from corresponding yaml files.
     All shortcuts should be in the form of `@shortcut_name`.
     Example:
-    - @latent -> unwrap configurations/shortcut/latent/base.yaml and configurations/shortcut/latent/dataset_name.yaml
-    - @mit_vision/h100 -> unwrap configurations/shortcut/mit_vision/h100.yaml
+    - @name -> unwrap configurations/shortcut/name/base.yaml and configurations/shortcut/name/dataset_name.yaml
+    - @DPT/M -> unwrap configurations/shortcut/DPT/M.yaml
+    The dataset is the one of the `--config-name` recipe, or of `config_name` if none is given.
     """
     # find the default dataset
-    defaults = OmegaConf.load(f"{config_path}/{config_name}.yaml").defaults
-    dataset = next(default.dataset for default in defaults if "dataset" in default)
+    config_name = _config_name_from_argv(argv) or config_name
+    dataset = _default_dataset(config_path, config_name)
     # check if dataset is overridden
     for arg in argv:
         if arg.startswith("dataset="):
@@ -80,17 +116,18 @@ def unwrap_shortcuts(
             # this is a workaround to enable overriding the backbone in the command line
             # otherwise, the backbone could be re-overridden by
             # the backbone cfgs in dataset-experiment dependent cfgs
-            new_argv += override_backbone(arg[19:])
+            new_argv += override_backbone(arg[19:], config_path=config_path)
         else:
             new_argv.append(arg)
 
     return new_argv
 
 
-def override_backbone(name: str) -> list[str]:
+def override_backbone(name: str, config_path: Optional[str] = None) -> list[str]:
     """
     Override the backbone with the specified name.
     """
+    config_path = config_path or configuration_path()
     return ["algorithm.backbone=null"] + _yaml_to_cli(
-        f"configurations/algorithm/backbone/{name}.yaml", prefix="algorithm.backbone"
+        f"{config_path}/algorithm/backbone/{name}.yaml", prefix="algorithm.backbone"
     )

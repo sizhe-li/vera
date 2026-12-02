@@ -22,144 +22,132 @@
 
 https://github.com/user-attachments/assets/4d5d7325-43df-43e8-ae25-222e3b2c5417
 
-**VERA** (**V**ideo-to-**E**mbodied **R**obot **A**ction model) is a **two-stage**, closed-loop
-video-to-action policy. It leaves a video generative model **as-is** as an action-free world model that
-"dreams" the future, and trains an embodiment-specific **inverse-dynamics model (IDM)** — built on the
-robot's **Jacobian** — to translate that dream into actions:
+**VERA** (**V**ideo-to-**E**mbodied **R**obot **A**ction model) is a two-stage, closed-loop
+video-to-action policy:
 
-1. **Video planner** (`vera.video_model` / `vera.idm.dfot`)
-2. **Jacobian IDM** (`vera.idm` + `vera.policy`)
+1. **Video planner** (`vera.models.wan`, `vera.models.dfot`, `vera.planning`): a video generative model
+   that predicts the future from the current observation and an optional language prompt. It never sees
+   actions. The Wan2.1 planners are fine-tuned on robot video; the PushT planner is a small video
+   diffusion model (about 2.4M parameters, 3D U-Net backbone) trained from scratch with the DFoT code.
+2. **Jacobian IDM** (`vera.models.inverse_dynamics`, `vera.policy`): an embodiment-specific
+   inverse-dynamics model that predicts the robot's Jacobian, the map from actions to image motion, and
+   solves for the action that produces the motion of the predicted frames.
 
-**Start here:** [Install](#install) → [Run VERA](#run-vera) (each task is one server command + one
-notebook). To see the planner alone — no simulator, no robot — jump straight to the
-[DROID generation walkthrough](#droid-video-generation-from-language-no-sim-no-robot).
+**Start here:** the [quick start](#quick-start) below, then
+[docs/GETTING_STARTED.md](docs/GETTING_STARTED.md), which covers the install, the downloads and every
+task in detail. To see the planner alone, without a simulator or robot, run the
+[DROID generation walkthrough](docs/GETTING_STARTED.md#droid-video-generation).
 
 ---
 
-<a id="news"></a>
-## 🔥 News
+## This release
 
-- **Aug 2026 — PushT training data released.** Both packed training sets now ship on
-  [HF](https://huggingface.co/sizhe-lester-li/VERA): `pusht-packed/` (206 teleop episodes, ~1.9 GB) and
-  `pusht-noise-packed/` (18,685 random-exploration episodes, ~61 GB) — JPEG frames + MegaFlow optical
-  flow. Setup: [TRAINING.md](TRAINING.md); regeneration: `scripts/data/pack_pusht.py` +
-  [docs/DATA_GENERATION.md](docs/DATA_GENERATION.md).
-- **Jul 2026 — DROID: language-conditioned video generation.** The 14B DROID WAN planner + a
-  self-contained notebook ([walkthrough](#droid-video-generation-from-language-no-sim-no-robot)) — watch
-  the planner follow different language prompts from real multi-camera context, no robot required.
-- **Jun 2026 — Wave 1.** MimicGen + PushT: full code, checkpoints, serving stack, and client notebooks.
+- **Allegro-Sim support.** The Allegro-Sim environment is now included (`allegro_env/`, MIT): the
+  simulated Allegro hand, the cube and the three cameras, as a package of its own. Install it next to
+  VERA with `pip install -e ".[allegro]" -c constraints.txt` and
+  `pip install -e ./allegro_env -c constraints.txt`; `python -m vera.eval.allegro` then runs against
+  it without further settings. No Allegro IDM or Allegro-only planner is hosted, and no trained model
+  has been run on the environment in this release. See [docs/ALLEGRO.md](docs/ALLEGRO.md).
+- **New package layout** (`vera.models`, `vera.training`, `vera.planning`, `vera.tracking`, `vera.eval`).
+  Imports and pickled class paths from the previous layout keep working through `vera.compat`, except
+  for the modules removed in this release ([docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)).
+- **Evaluation package** `vera.eval`: by default, seeded start states and the
+  standard success rules; the paper's PushT protocol as an explicitly named preset; one log row per
+  episode; per-episode sampler seeds sent to the server. See [docs/EVALUATION.md](docs/EVALUATION.md).
+- **Install fixes**: pins that resolve on Python 3.10, robomimic and MimicGen from pinned git commits.
+- **Corrected description** of the paper's PushT protocol, a description of the released MimicGen
+  walkthrough's demonstration starts and 20-frame warm-up, and an erratum for the `pusht-packed`
+  training data.
+- CPU tests and CI.
+
+[docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) lists the changes and the known differences from the
+paper.
 
 ---
 
 <a id="install"></a>
-## Install
+## Quick start
 
-VERA targets **Python 3.11** + **PyTorch 2.6 (CUDA 12.4)**. Self-contained — no sibling repos on `sys.path`.
+Tested with Python 3.10 and PyTorch 2.7 (CUDA 12.8 wheels, needed on Blackwell GPUs);
+[docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) lists the tested versions, the CUDA 12.4 option and
+the tracker setup.
 
 ```bash
-git clone git@github.com:sizhe-li/VERA.git && cd VERA
-pip install -e ".[idm,video]"            # the two stages (IDM + video planner)
-pip install -e ".[eval]"                 # simulators: gymnasium, gym-pusht, robomimic, robosuite, mimicgen, mujoco
+git clone https://github.com/sizhe-li/VERA.git && cd VERA
+pip install torch==2.7.1 torchvision==0.22.1 --index-url https://download.pytorch.org/whl/cu128
+pip install "cmake<4"                     # egl_probe (eval extra) does not build with CMake 4
+pip install -e ".[idm,video,eval]"        # both stages + the PushT and MimicGen simulators
+pip install --no-deps "robomimic @ git+https://github.com/ARISE-Initiative/robomimic.git@ae5799f0fae05c4559ee1f9645b0f77eb5251929"
 ```
 
-Notes:
-
-- **PushT** rollouts seed initial states from the original replay buffer `pusht_cchi_v7_replay.zarr`
-  ([Diffusion Policy](https://github.com/real-stanford/diffusion_policy) release):
-  ```bash
-  wget https://diffusion-policy.cs.columbia.edu/data/training/pusht.zip && unzip pusht.zip
-  ```
-  Point the notebook's `ZARR_PATH` at `.../pusht/pusht_cchi_v7_replay.zarr`.
-- **MimicGen** needs the task dataset HDF5 for initial states (e.g. `stack_d0.hdf5`) from
-  [🤗 `amandlek/mimicgen_datasets`](https://huggingface.co/datasets/amandlek/mimicgen_datasets).
-- **VGGT** (IDM backbone for both Wave-1 IDMs) installs with the `idm` extra as a git dependency; if
-  git installs are blocked: `pip install "git+https://github.com/facebookresearch/vggt.git"`. Weights
-  pull from `facebook/VGGT-1B` on first use.
-- **flash-attn** is optional — the WAN path falls back to SDPA if absent.
-
-Verify: `python -c "import vera, vera.policy, vera.idm, vera.server; print('vera ok')"`
-
----
+robomimic is installed without its dependencies because its v0.5.0 release pins versions of diffusers,
+transformers and huggingface_hub that conflict with the video planner's stack. Downloads need the
+`huggingface_hub` 1.x CLI in its own environment ([Checkpoints and data](#checkpoints-and-data)).
 
 <a id="run-vera"></a>
-## ⚡ Run VERA
+Each simulated task runs a policy server in one terminal and a client in another: a notebook for a
+quick look, or `vera.eval` for success rates.
 
-Every sim task runs the **same two steps**: start a policy server in one terminal, run its client
-notebook in another. The notebook drives the sim, prints the success rate, and inlines rollout videos.
+| Task | Server | Notebook | Evaluation |
+|---|---|---|---|
+| PushT, planar pushing | `--embodiment pusht` | `examples/pusht_dfot_stack.ipynb` | `python -m vera.eval.pusht` |
+| MimicGen `stack_d0`, two-block stacking | `--embodiment mimicgen` | `examples/mimicgen_stack.ipynb` | `python -m vera.eval.mimicgen` |
+| Allegro-Sim, in-hand cube rotation (environment in `allegro_env/`) | `--embodiment allegro`, with your own planner and IDM | | `python -m vera.eval.allegro` ([docs/ALLEGRO.md](docs/ALLEGRO.md)) |
+| DROID, video generation from language | no server | `examples/droid_generation.ipynb` | |
 
-```
-  Terminal 1 — server                         Jupyter — client notebook
-  ┌──────────────────────────────┐              ┌──────────────────────────────┐
-  │ python -m vera.server        │ ───────────▶ │ open the notebook → Run All  │
-  │   .start_vera_server ...     │  :8800/:8820 │ → success rate + videos      │
-  └──────────────────────────────┘              └──────────────────────────────┘
-```
-
-| Task | Server | **Client notebook** |
-|---|---|---|
-| **PushT** — planar push-to-goal | `--embodiment pusht` | `examples/pusht_dfot_stack.ipynb` |
-| **MimicGen** — 2-block stacking | `--embodiment mimicgen` | `examples/mimicgen_stack.ipynb` |
-| **DROID** — video generation from language | *(no server)* | `examples/droid_generation.ipynb` |
-
-### PushT (DFoT planner — small, loads in seconds)
+For PushT, after downloading `pusht-dfot/` and `pusht-idm/`:
 
 ```bash
+export VERA_PUSHT_PLANNER_CKPT=$PWD/vera-ckpts/pusht-dfot/model.ckpt
+export VERA_PUSHT_DYNAMICS_CKPT=$PWD/vera-ckpts/pusht-idm/model.ckpt
 python -m vera.server.start_vera_server --embodiment pusht --port 8820 --vis-port 8821
 ```
-Then open **`examples/pusht_dfot_stack.ipynb`** → **Run All**.
 
-- rolls out the walkthrough's default start state (set `FRAME_INDICES = None` for a population success
-  rate), prints the result, and inlines the rollout + composite policy-vis;
-- checkpoint paths come from the `VERA_PUSHT_*` env vars (see `vera/server/start_server_pusht.py`);
-- plans 3 future frames per replan, executes 2 (`VERA_PUSHT_ACTION_CHUNK_HORIZON=3`,
-  `VERA_PUSHT_N_ACTION_STEPS=2`, env-overridable);
-- **reproducing the paper's success rate** (exact state list, recipe, verified numbers, video viewer):
-  [`docs/PUSHT_REPRODUCTION.md`](docs/PUSHT_REPRODUCTION.md).
-
-### MimicGen two-block stacking (WAN planner)
-
-```bash
-export VERA_WAN_CKPT_ROOT=/path/to/Wan2.1-T2V-1.3B            # frozen Wan2.1 base (text-enc + VAE)
-export VERA_MIMICGEN_CKPT_DIR=./vera-ckpts/mimicgen-wan-1.3b  # specialist DiT + flow decoder
-python -m vera.server.start_vera_server --embodiment mimicgen --port 8800 --vis-port 8801 \
-    --algo-config $VERA_MIMICGEN_CKPT_DIR/algo_config.yaml \
-    --text "A robot arm stacks one block on top of another block"
-```
-Then open **`examples/mimicgen_stack.ipynb`** → **Run All**.
-
-- set **both** env vars before launching; the Jacobian IDM loads via `VERA_MIMICGEN_DYNAMICS_CKPT`
-  (default `./vera-ckpts/idm-mimicgen-285ouq1q/model.ckpt`);
-- swap pieces live via `VERA_DYNAMICS_RUN_ID`, `VERA_TRACKER_BACKEND`, `VERA_MOTION_PLAN_SCALE`,
-  `VERA_N_ACTION_STEPS`.
-
-### DROID: video generation from language (no sim, no robot)
-
-The planner by itself: the notebook continues real multi-camera context frames under different language
-prompts and the generated futures follow (executed outputs ship in the notebook, so you can inspect
-before running anything). Single GPU, ~60 GB VRAM (bf16); no server.
-
-```bash
-export VERA_DROID_CKPT_DIR=./vera-ckpts/wan-droid-14b       # DROID WAN planner (DiT + algo_config.yaml)
-export VERA_WAN14B_CKPT_ROOT=/path/to/Wan2.1-I2V-14B-480P   # frozen Wan2.1 base (text-enc + VAE + CLIP)
-```
-Then open **`examples/droid_generation.ipynb`** → **Run All**.
-
-- two experiments on the bundled clips (`examples/droid_demo_videos/`, three synchronized DROID
-  cameras): one prompt from five start times, and three prompts from one start frame;
-- **have a DROID setup?** Swap in short clips from your own cameras for a zero-shot check of how the
-  planner generalizes to your scene — before anything runs on the robot.
+Then open `examples/pusht_dfot_stack.ipynb` and run all cells. The notebook rolls out one start state
+three times to show the loop; that is not a success-rate estimate. The MimicGen and DROID commands and
+the success-rate evaluations are in [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md).
+[docs/PUSHT_REPRODUCTION.md](docs/PUSHT_REPRODUCTION.md) describes the paper's PushT protocol: its 16
+start states and how they were chosen, both success rules, the server settings and the two reruns
+shipped in `examples/results/`. [docs/MIMICGEN_REPRODUCTION.md](docs/MIMICGEN_REPRODUCTION.md)
+describes the MimicGen server settings, the tracker, the demonstration starts and their 20-frame
+warm-up, and [docs/DROID_SERVING.md](docs/DROID_SERVING.md) covers serving the DROID policy on a
+Franka FR3.
 
 ---
 
-## Live viewer — watch the policy think
+## The paper's simulation results
 
-Pass `--vis-port` to any server and open `http://localhost:<vis-port>/` for a dashboard that streams
-VERA's **entire two-stage pipeline live** as the rollout runs — the policy is interpretable by
-construction, not a black box:
+| Task | Paper (Table 1, J-IDM) | Checkpoints | In this repository |
+|---|---|---|---|
+| PushT-Sim | 92.5 ± 2.1 success (148 of 160 episodes) | `pusht-dfot`, `pusht-idm` | The protocol in [PUSHT_REPRODUCTION.md](docs/PUSHT_REPRODUCTION.md); two reruns with 144 and 143 of 160 in `examples/results/`. |
+| Panda-Sim (MimicGen) | 94.0 ± 3.4 | `mimicgen-wan-1.3b` and IDM `idm-mimicgen-285ouq1q`, according to the model card | The model card points to the `stack_d0` task. The released code's protocol in [MIMICGEN_REPRODUCTION.md](docs/MIMICGEN_REPRODUCTION.md). The paper run's starts, n, horizon, tracker and IDM are not part of this repository. |
+| Allegro-Sim | 70.0 ± 14.5 | no Allegro IDM or Allegro-only planner is hosted; `omni-wan` was trained with Allegro-Sim video | The environment in `allegro_env/`, and the runner and protocol in [ALLEGRO.md](docs/ALLEGRO.md). The paper run's settings are not part of this repository. |
+
+The paper's PushT start states are not a random sample; how they were chosen is in
+[PUSHT_REPRODUCTION.md](docs/PUSHT_REPRODUCTION.md#the-16-start-states). Success there means at least
+73.8% overlap with the goal within 200 steps. The standard gym-pusht rule requires more than 95%
+overlap, with a limit of 300 steps.
+
+## How evaluation works
+
+`vera.eval` evaluates from fixed seeded start states (a development set and a test set) and scores named
+success rules. Each episode sends its own sampler seed to the
+server, so a run can be repeated, and every episode is written as one row with its start, seed, rule
+outcomes and the settings the server reports. `python -m vera.eval.report` prints `k of n (p% ± se)` with a Wilson
+interval. The paper's PushT protocol is available as `--preset paper_v1`. Details:
+[docs/EVALUATION.md](docs/EVALUATION.md). Every heuristic in the action path, with its default per
+embodiment: [docs/ACTION_PATH.md](docs/ACTION_PATH.md).
+
+---
+
+## Live viewer
+
+Pass `--vis-port` to any server and open `http://localhost:<vis-port>/` for a dashboard that streams both
+stages while a rollout runs:
 
 ![VERA live viewer](docs/assets/viewer.png)
 
-Each row is one camera view, read left → right:
+Each row is one camera view, read left to right:
 
 | Panel | What it shows |
 |---|---|
@@ -168,86 +156,97 @@ Each row is one camera view, read left → right:
 | **Dream** | the decoded future frames |
 | **Jacobian field** | the map that turns the dream into the next action |
 
-The per-chunk player scrubs each dream chunk frame-by-frame. The notebooks inline the same composite via
-`show_policy_vis()`; snapshot with `python -m vera.server.save_vis_video --output dream.mp4`.
+The per-chunk player scrubs each dream chunk frame by frame. The notebooks inline the same composite via
+`show_policy_vis()`; save it with `python -m vera.server.save_vis_video --output dream.mp4`.
 
 ---
 
-## Checkpoints & data
+## Checkpoints and data
 
-Hosted at [`huggingface.co/sizhe-lester-li/VERA`](https://huggingface.co/sizhe-lester-li/VERA). VERA hosts
-only the **trained** artifacts and **training data**; frozen upstream pieces pull from their original homes.
+Hosted at [`huggingface.co/sizhe-lester-li/VERA`](https://huggingface.co/sizhe-lester-li/VERA). VERA
+hosts only the trained artifacts and training data; frozen upstream pieces are pulled from their original
+homes.
 
-| Group | dir | what |
+| Group | Folder | Contents |
 |---|---|---|
-| **Planners** | `mimicgen-wan-1.3b/` | MimicGen specialist WAN planner (DiT-only bf16, ~2.8 GB) + flow decoder + `algo_config.yaml` |
-| | `pusht-dfot/` | PushT DFoT flow planner (~39 MB) + `run_config.yaml` |
+| **Planners** | `mimicgen-wan-1.3b/` | MimicGen WAN planner (DiT-only bf16, ~2.8 GB) + flow decoder + `algo_config.yaml` |
+| | `pusht-dfot/` | PushT DFoT planner (~39 MB) + `run_config.yaml` |
 | | `wan-droid-14b/` | DROID WAN planner (DiT-only bf16, ~31 GB) + `algo_config.yaml` |
-| | `omni-wan/` | cross-embodiment OMNI WAN planner (DiT-only bf16, ~33 GB) — Wave 2 |
-| **Jacobian IDMs** | `pusht-idm/` | PushT IDM (~232 MB) — reproduction: [`docs/PUSHT_REPRODUCTION.md`](docs/PUSHT_REPRODUCTION.md) |
-| | `idm-mimicgen-285ouq1q/` | MimicGen IDM, VGGT-based (~11.3 GB) — the serving default |
-| | `idm-mimicgen/` | MimicGen IDM, DPT variant (~230 MB) |
-| | `idm-droid/` | DROID IDM, VGGT-based (~5.1 GB) — Wave 2 |
-| **Training data** | `pusht-packed/` | packed PushT training set (206 episodes, ~1.9 GB) — [TRAINING.md](TRAINING.md) |
-| | `pusht-noise-packed/` | packed PushT noise set (18,685 episodes, ~61 GB) — [TRAINING.md](TRAINING.md) |
-| **Demo assets** | `droid-demo-clips/` | multi-view robot clips for the generation walkthrough (~100 MB) |
-| **Upstream** | `Wan-AI/Wan2.1-T2V-1.3B` · `Wan-AI/Wan2.1-I2V-14B-480P` · `facebook/VGGT-1B` | WAN bases + IDM backbone (not re-hosted) |
+| | `omni-wan/` | cross-embodiment WAN planner (DiT-only bf16, ~33 GB) |
+| **Jacobian IDMs** | `pusht-idm/` | PushT IDM, DPT on DINOv2-small (~232 MB) |
+| | `idm-mimicgen-285ouq1q/` | MimicGen IDM, VGGT-based (~11.3 GB), the serving default |
+| | `idm-mimicgen/` | MimicGen IDM, DPT-VGGT fusion (~260 MB) |
+| | `idm-droid/` | DROID IDM, VGGT-based (~5.1 GB) |
+| **Training data** | `pusht-packed/` | 206 PushT demonstrations (~1.9 GB); see [TRAINING.md](TRAINING.md) |
+| | `pusht-noise-packed/` | 18,685 PushT episodes from DINO-WM, expert trajectories replayed with added noise (~61 GB); see [TRAINING.md](TRAINING.md) |
+| | `pusht-replay/` | unchanged Diffusion Policy `pusht.zip` (31 MB) with `SHA256SUMS.txt` |
+| **Demo assets** | `droid-demo-clips/` | three-camera robot clips for the generation walkthrough (~100 MB) |
+| **Upstream** | `Wan-AI/Wan2.1-T2V-1.3B` · `Wan-AI/Wan2.1-I2V-14B-480P` · `facebook/VGGT-1B` | WAN bases and IDM backbone, not re-hosted |
 
-**Download** (`pip install -U huggingface_hub` — **1.x or newer required**: older versions
-(≤0.36) silently truncate this repo's large file listing, so `--include` patterns and full
-downloads match nothing or miss folders; the symptom is `Fetching 0 files`):
+Downloads need the `huggingface_hub` 1.x CLI: older versions truncate this repository's file listing, so
+`--include` patterns match nothing (`Fetching 0 files`). The runtime pins `huggingface_hub<1.0`, so keep
+the CLI in its own environment:
 
 ```bash
-# (1) Wave-1 only — everything the MimicGen + PushT notebooks need              (~15 GB)
-hf download sizhe-lester-li/VERA --local-dir ./vera-ckpts \
-  --include "mimicgen-wan-1.3b/*" "idm-mimicgen-285ouq1q/*" "idm-mimicgen/*" \
-            "pusht-dfot/*" "pusht-idm/*"
+python -m venv .hf-cli && .hf-cli/bin/pip install "huggingface_hub>=1.0,<2"
 
-# (2) + the DROID generation walkthrough                                        (~46 GB)
-hf download sizhe-lester-li/VERA --local-dir ./vera-ckpts \
-  --include "mimicgen-wan-1.3b/*" "idm-mimicgen-285ouq1q/*" "idm-mimicgen/*" \
-            "pusht-dfot/*" "pusht-idm/*" "wan-droid-14b/*" "droid-demo-clips/*"
+# MimicGen + PushT (~15 GB)
+.hf-cli/bin/hf download sizhe-lester-li/VERA --local-dir ./vera-ckpts \
+  --include "mimicgen-wan-1.3b/*" "idm-mimicgen-285ouq1q/*" "idm-mimicgen/*" "pusht-dfot/*" "pusht-idm/*"
 
-# (3) everything — all planners, IDMs, and both training-data packs             (~136 GB)
-hf download sizhe-lester-li/VERA --local-dir ./vera-ckpts
+# DROID generation walkthrough (~31 GB)
+.hf-cli/bin/hf download sizhe-lester-li/VERA --local-dir ./vera-ckpts \
+  --include "wan-droid-14b/*" "droid-demo-clips/*"
 ```
 
-Then point the server/notebook at the downloaded paths (`--algo-config`, `VERA_PUSHT_*`,
+Then point the server or notebook at the downloaded paths (`--algo-config`, `VERA_PUSHT_*`,
 `VERA_WAN_CKPT_ROOT`).
 
 ---
 
 ## Training
 
-Both stages train through one Hydra entry point, `python -m vera.main` — see **[TRAINING.md](TRAINING.md)**
-for the full guide (getting the training data, data format, IDM training, WAN / OMNI video-planner
-finetuning, multi-GPU/FSDP), and **[docs/DATA_GENERATION.md](docs/DATA_GENERATION.md)** for regenerating
-the packed datasets from source.
-
-The cross-embodiment **OMNI** planner trains on a weighted mixture of Allegro-Sim + Allegro-Real +
-MimicGen + DROID (native fps/aspect, black-padded to a 576-wide multiview canvas); PushT currently uses
-its own DFoT planner. The 5-environment mixture config ships in
-`vera/configurations/config_wan_combined_5env.yaml`.
+Both stages train through one Hydra entry point, `python -m vera.main`. See [TRAINING.md](TRAINING.md)
+for the recipes (IDMs, WAN planners, the PushT DFoT planner, multi-GPU and FSDP) and
+[docs/DATA_GENERATION.md](docs/DATA_GENERATION.md) for regenerating the packed PushT datasets.
 
 ---
 
-## 🗺️ Release roadmap
+## Code organization
 
-_Last updated: **Aug 17, 2026**. The repo contains the unified code for **all** embodiments; the lists
-below track what is documented end-to-end._
+| Package | Contents |
+|---|---|
+| `vera.models` | networks: WAN, DFoT, Jacobian and direct inverse-dynamics models; checkpoint readers in `vera.models.loading` |
+| `vera.training` | training tasks, experiments, data modules and losses; entry point `python -m vera.main` |
+| `vera.planning` | inference pipelines for the WAN planners |
+| `vera.tracking` | point trackers: AllTracker, CoTracker, MegaFlow |
+| `vera.policy` | the two-stage policy: planning, the Jacobian solve and action chunking |
+| `vera.controller` | the Jacobian solver (`vera.controller.jacobian`), the real-robot controller and the simulator client |
+| `vera.server` | websocket policy server, per-embodiment builders and the live viewer |
+| `vera.env_runner` | simulator runners for PushT, MimicGen and Allegro-Sim |
+| `vera.eval` | evaluation: start sets, success rules, episode logs and reports |
+| `vera.datasets` | the dataset core shared by both stages |
+| `vera.configurations` | Hydra configs |
 
-**Ready today**
+Module paths of the previous layout (`vera.idm`, `vera.video_model`, `vera.experiments`,
+`vera.policy.world_models`) resolve to the same modules through `vera.compat`, so existing imports,
+notebooks and pickled class paths keep working, except for the modules removed in this release, which
+[docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) lists.
 
-- **MimicGen** (Panda, 2-block stacking) — checkpoints · serving · notebook · **training data** &nbsp;*(Jun 2026)*
-- **PushT** (planar pusher) — checkpoints · serving · notebook · **training data + reproduction guide** &nbsp;*(Jun–Aug 2026)*
-- **DROID video generation** — 14B WAN planner + walkthrough notebook, no robot required &nbsp;*(Jul 2026)*
-- **DROID policy serving** (FR3 real) — checkpoints · [serving walkthrough](docs/DROID_SERVING.md) ·
-  example client, robot-free validation included &nbsp;*(Aug 2026)*
+`allegro_env/` is not part of the `vera` package. It holds the Allegro-Sim environment, a package
+installed on its own, with its own README, tests and licence.
 
-**In progress**
+## Tests
 
-- **Allegro-Sim / Allegro-Real / IIWA-Sim** — code in-tree; simulators + docs coming (the `eval` extra
-  currently covers the MimicGen + PushT environments)
+```bash
+pip install -e ".[idm,video,eval,dev]"
+python -m pytest -q tests
+```
+
+The tests run on CPU with small synthetic fixtures and download nothing. `tests/test_allegro_boundary.py`
+checks that no file under `vera/` imports a module of the Allegro-Sim environment package.
+`tests/test_allegro_end_to_end.py` runs the Allegro runner against the real environment and is skipped
+unless the environment package is installed and a display can be opened ([docs/ALLEGRO.md](docs/ALLEGRO.md)).
 
 ---
 
@@ -259,16 +258,24 @@ under 140D0423C0075, by the Amazon Science Hub, by the MIT-Google Program for Co
 Advanced Micro Devices, Inc. under the AMD University Program's support of the MIT Hardware Consortium, and
 by a 2025 MIT Office of Research Computing and Data Seed Grant.
 
-## License & Citation
+## License and citation
 
-Released under the **MIT License** (see `LICENSE`); depended-upon code retains its own license (see
-`NOTICE`). VERA builds on **Wan2.1** (Apache-2.0), **VGGT** (Meta), **CLIP/open_clip** (MIT), and
-**cotracker/AllTracker**; the DFoT/DiT backbones are adapted from `facebookresearch/DiT` and `NVlabs/edm2`.
+Our code is released under the **MIT License** (see `LICENSE`). Code adapted from other projects keeps its
+own licence; [NOTICE](NOTICE) lists every component and the files it covers, and `LICENSES/` holds the
+licence texts. Some of that code is **not** MIT:
 
-**Checkpoint licenses:** the hosted weights are Apache-2.0, except `idm-droid/` and
+- the VGGT-derived DPT head and decoder are under the VGGT License;
+- the WAN training and inference code comes from Large Video Planner, whose repository has no licence
+  file; its licence is to be confirmed.
+
+The Allegro-Sim environment package in `allegro_env/` is also under the MIT License; the text is in
+`allegro_env/LICENSE`.
+
+**Checkpoint licences:** the hosted weights are Apache-2.0, except `idm-droid/` and
 `idm-mimicgen-285ouq1q/`, which bundle the **VGGT-1B** backbone weights
-([CC-BY-NC-4.0](https://huggingface.co/facebook/VGGT-1B)) and are therefore **non-commercial**.
-Per-checkpoint details are on the [HF model card](https://huggingface.co/sizhe-lester-li/VERA).
+([CC-BY-NC-4.0](https://huggingface.co/facebook/VGGT-1B)) and are therefore **non-commercial**. CoTracker
+and MimicGen, which some evaluations use, are non-commercial as well. Per-checkpoint details are on the
+[HF model card](https://huggingface.co/sizhe-lester-li/VERA).
 
 ```bibtex
 @article{li2026turningvideomodelsgeneralist,
@@ -281,3 +288,13 @@ Per-checkpoint details are on the [HF model card](https://huggingface.co/sizhe-l
       url={https://arxiv.org/abs/2605.27817}, 
 }
 ```
+
+## Research template
+
+This repo is using [Boyuan Chen](https://boyuan.space/)'s research template
+[repo](https://github.com/buoyancy99/research-template). By its license, you must keep the above sentence
+and this setence in `README.md` and the `LICENSE` file to credit the author.
+
+This repo is forked from [Boyuan Chen](https://boyuan.space/)'s research template
+[repo](https://github.com/buoyancy99/research-template). By its license, you must keep the above sentence
+in `README.md` and the `LICENSE` file to credit the author.

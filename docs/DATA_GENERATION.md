@@ -10,7 +10,7 @@ needed if you want to rebuild the bytes yourself.
 
 | | `pusht-packed/` | `pusht-noise-packed/` |
 |---|---|---|
-| Episodes | 206 (human teleop) | 18,685 (uniform-random exploration) |
+| Episodes | 206 (human teleop) | 18,685 (DINO-WM: expert trajectories replayed with added noise) |
 | Size | ~1.9 GB | ~61 GB |
 | RGB | 504×504 JPEG (quality 90), 10 fps, view `00` | same |
 | Optical flow | MegaFlow, `qint8_zstd_npz` codec, native 504×504 | same |
@@ -19,20 +19,28 @@ needed if you want to rebuild the bytes yourself.
 | Motion tracks | skipped | skipped |
 | Dataset config | `dataset/pusht_packed.yaml` | `dataset/pusht_noise_packed.yaml` |
 
-Both packs use the same on-disk format (`okto_packed` v1): one
+**Alignment of frames and states in `pusht-packed`.** In the released standard pack, packed RGB
+frame `t` shows replay state `t+1`, while the stored `traj_state[t]` is replay state `t`, so frames
+are one step ahead of the states and of the command actions read from the replay buffer. The original
+zarr images match their own state rows; the offset comes from the rendering step of the pack. The
+released bytes and the training loaders are unchanged; account for the offset when you pair frames
+with states or actions.
+
+Both packs use the same on-disk format (packed v1): one
 `shard_XXXXXX/<episode_id>.npz` per episode holding JPEG frame entries
 (`frame_{i:06d}_view_00`), quantized flow entries (`flow_{i:06d}_view_00`),
 `traj_*` arrays and a JSON metadata blob, plus a top-level rich `index.json` and
 `format_manifest.json`.
 
-**Noise-pack quirk (matches the released bytes and the internal training runs):**
+**Noise-pack quirk (matches the released pack and the training runs of the released checkpoints):**
 the DINO-WM state tensor is zero-padded to a fixed 246 rows per episode, while the
 rendered videos have the episode's true length (~80–125 frames). Each NPZ therefore
 stores more `traj_state` rows than decoded frames, and the per-episode metadata's
-`num_frames`/rgb key list reflect the padded 246. Frame `k` aligns with state row
-`k`; the loader's rejection-sampling retry (`vera/datasets/base.py`,
-`_getitem_action`) discards windows that land past the decoded video, so training
-only ever sees correctly aligned frames.
+`num_frames`/rgb key list reflect the padded 246. By the generation convention, frame `k` shows
+state row `k`.
+The loader's rejection-sampling retry (`vera/datasets/base.py`, `_getitem_action`)
+discards windows that land past the decoded video, so training never reads past the end
+of the video.
 
 ## Regenerating
 
@@ -59,7 +67,7 @@ extra) with `render_mode="rgb_array"` at **504×504, 10 fps**, writing
 * standard: reset to the episode's first replay-buffer state and replay its states;
 * noise: reset to `states[ep, 0]` and step through `abs_actions[ep, :seq_lengths[ep]-1]`.
 
-Any mp4 writer works (the internal renders used `mediapy`). Episode ids are
+Any mp4 writer works (the released pack's renders used `mediapy`). Episode ids are
 zero-padded decimal (`000000` …), one directory per episode.
 
 ### 3. Pack
@@ -88,8 +96,8 @@ python scripts/data/pack_pusht.py --dataset-type pusht_noise \
 
 All codec defaults (`--rgb-codec jpeg --rgb-quality 90 --flow-codec qint8_zstd_npz
 --megaflow-window-size 4 --megaflow-iters 8`) match the released byte sets; the
-internal noise pack was generated with exactly these settings sharded 500
-episodes/job. The packer is preemption-safe (atomic NPZ writes, existing episodes
+released noise pack was generated with exactly these settings, sharded 500
+episodes per job. The packer is preemption-safe (atomic NPZ writes, existing episodes
 skipped on restart).
 
 ### MegaFlow install + GPU requirements

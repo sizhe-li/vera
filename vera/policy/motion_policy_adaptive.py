@@ -1,6 +1,4 @@
-import json
 import warnings
-from pathlib import Path
 from typing import Any, Literal, cast
 
 import numpy as np
@@ -244,7 +242,7 @@ class MotionPolicyAdaptiveMixin:
         self._feedback_queue.clear()
         # Honor synthetic warm-start: cfg.initial_mismatch_ema > 0 puts the
         # controller into a defensive regime at step 0 (lower gain_scale,
-        # higher lam_scale), replacing the lost Mar-12 adaptive snapshot.
+        # higher lam_scale).
         initial_ema = float(
             getattr(self.cfg.adaptive_controller, "initial_mismatch_ema", 0.0)
         )
@@ -333,107 +331,11 @@ class MotionPolicyAdaptiveMixin:
             }
         )
 
-    def get_adaptive_controller_snapshot(self) -> dict[str, Any]:
-        runtime = self.get_adaptive_controller_runtime()
-        return self._json_safe(
-            {
-                "adaptive_cfg": runtime["adaptive_cfg"],
-                "warm_start_state": runtime["warm_start_state"],
-                "final_runtime": runtime["runtime"],
-            }
-        )
-
-    def load_adaptive_controller_snapshot(
-        self,
-        snapshot: dict[str, Any] | str | Path,
-        *,
-        apply_config: bool = True,
-        reset_state: bool = True,
-    ) -> dict[str, Any]:
-        payload: dict[str, Any]
-        if isinstance(snapshot, (str, Path)):
-            snapshot_path = Path(snapshot)
-            payload = json.loads(snapshot_path.read_text())
-        elif isinstance(snapshot, dict):
-            payload = snapshot
-        else:
-            raise TypeError("snapshot must be a dict, str path, or pathlib.Path")
-
-        adaptive_cfg = payload.get("adaptive_cfg", {})
-        if apply_config and isinstance(adaptive_cfg, dict):
-            self.configure_adaptive_controller(
-                enabled=adaptive_cfg.get("enabled"),
-                reset_state=False,
-                mode=adaptive_cfg.get("mode"),
-                ema_alpha=adaptive_cfg.get("ema_alpha"),
-                invalid_track_penalty=adaptive_cfg.get("invalid_track_penalty"),
-                lam_max_scale=adaptive_cfg.get("lam_max_scale"),
-                action_gain_min_scale=adaptive_cfg.get("action_gain_min_scale"),
-                action_gain_max_scale=adaptive_cfg.get("action_gain_max_scale"),
-                eps=adaptive_cfg.get("eps"),
-                use_track_mismatch_for_lam=adaptive_cfg.get(
-                    "use_track_mismatch_for_lam"
-                ),
-                grouped_action_ema_alpha=adaptive_cfg.get("grouped_action_ema_alpha"),
-                grouped_action_eps=adaptive_cfg.get("grouped_action_eps"),
-                grouped_action_dt_eps=adaptive_cfg.get("grouped_action_dt_eps"),
-                grouped_action_step_up=adaptive_cfg.get("grouped_action_step_up"),
-                grouped_action_step_down=adaptive_cfg.get("grouped_action_step_down"),
-                translation_gain_min_scale=adaptive_cfg.get(
-                    "translation_gain_min_scale"
-                ),
-                translation_gain_max_scale=adaptive_cfg.get(
-                    "translation_gain_max_scale"
-                ),
-                rotation_gain_min_scale=adaptive_cfg.get("rotation_gain_min_scale"),
-                rotation_gain_max_scale=adaptive_cfg.get("rotation_gain_max_scale"),
-                gripper_gain_min_scale=adaptive_cfg.get("gripper_gain_min_scale"),
-                gripper_gain_max_scale=adaptive_cfg.get("gripper_gain_max_scale"),
-                enable_gripper_channel_adaptation=adaptive_cfg.get(
-                    "enable_gripper_channel_adaptation"
-                ),
-            )
-
-        if reset_state:
-            self.reset_adaptive_controller_state()
-
-        warm_start_state = payload.get("warm_start_state")
-        if isinstance(warm_start_state, dict):
-            self.set_warm_start_state(warm_start_state)
-        else:
-            final_runtime = payload.get("final_runtime", {})
-            mismatch_ema = (
-                final_runtime.get("mismatch_ema")
-                if isinstance(final_runtime, dict)
-                else None
-            )
-            if mismatch_ema is not None:
-                self.set_warm_start_state(
-                    {
-                        "adaptive_mismatch_ema": mismatch_ema,
-                        "adaptive_channel_state": (
-                            final_runtime.get("channel_gain_state")
-                            if isinstance(final_runtime, dict)
-                            else None
-                        ),
-                    }
-                )
-
-        return self.get_adaptive_controller_runtime()
-
-    def save_adaptive_controller_snapshot(
-        self,
-        path: str | Path,
-    ) -> dict[str, Any]:
-        snapshot = self.get_adaptive_controller_snapshot()
-        Path(path).write_text(json.dumps(self._json_safe(snapshot), indent=2))
-        return snapshot
-
     def _get_feedback_tracker(self):
         if self._feedback_tracker is not None:
             return self._feedback_tracker
 
-        from vera.policy.world_models.tracker_backends import build_motion_tracker
+        from vera.tracking.tracker_backends import build_motion_tracker
 
         self._feedback_tracker = build_motion_tracker(
             self.cfg.motion_planner,
@@ -448,7 +350,7 @@ class MotionPolicyAdaptiveMixin:
         view_keys: list[str] | None = None,
         view_widths: list[int] | None = None,
     ):
-        from vera.policy.world_models.tracker_backends import infer_multiview_tracks
+        from vera.tracking.tracker_backends import infer_multiview_tracks
 
         rgb_pair = rgb_pair.to(device=self.device, dtype=torch.float32)
         tracker = self._get_feedback_tracker()

@@ -7,14 +7,13 @@ concatenated and split by ``meta/episode_ends``. The packed NPZ carries only RGB
 ``PushTPosCmdDeltaAction`` (vera/datasets/core/actions.py) reads actions/state through a
 ``loader.load_pusht_zarr()`` provider instead of ``loader.load_trajectory``.
 
-This is the SELF-CONTAINED port of okto ``PushTPosCmdDeltaAction.__init__``
-(project/okto/datasets/action/loaders/action_loader.py:158-197): open the zarr once,
-slice ``data/action`` and ``data/state`` to ``joint_indices``, compute the per-channel
+The provider opens the zarr once, slices ``data/action`` and ``data/state`` to
+``joint_indices``, and computes the per-channel
 ``action_abs_max`` as the ``action_percentile`` (default 99.5) of |consecutive action
 delta| over each episode (clipped to >= 1e-3), and the state ``q_min``/``q_max`` (from
 cfg if pre-computed, else the zarr min/max). The provider object exposes exactly the
-attributes the vera action model reads: ``action``, ``state``, ``episode_ends``,
-``action_abs_max``, ``q_min``, ``q_max``. NO ``import okto``.
+attributes the action model reads: ``action``, ``state``, ``episode_ends``,
+``action_abs_max``, ``q_min``, ``q_max``.
 """
 
 from __future__ import annotations
@@ -57,8 +56,7 @@ def _patch_zarr_v2_codec_bug() -> None:
 
 class PushtZarr:
     """Opened-zarr view exposing the arrays + precomputed stats the PushT action model
-    reads. Attributes mirror the synthetic ``_Zarr`` fixture in the action-model parity
-    test so the same ``PushTPosCmdDeltaAction.compute`` path serves both."""
+    reads. A test fixture with the same attributes can stand in for it."""
 
     def __init__(
         self,
@@ -91,7 +89,7 @@ class PushtZarr:
         self.action = np.asarray(self._z["data"]["action"])  # (N_total, A)
         self.state = np.asarray(self._z["data"]["state"])    # (N_total, A_state)
 
-        # state bounds: cfg-precomputed if given (okto pre_q_min/pre_q_max), else zarr.
+        # state bounds: cfg-precomputed if given, else the zarr min/max.
         if q_min is not None and q_max is not None:
             self.q_min = np.asarray(q_min, dtype=np.float32)
             self.q_max = np.asarray(q_max, dtype=np.float32)
@@ -101,7 +99,7 @@ class PushtZarr:
             self.q_max = sj.max(axis=0).astype(np.float32)
 
         # action_abs_max: per-channel percentile of |consecutive action delta| within
-        # each episode (okto action_loader.py:181-193). cfg override wins.
+        # each episode. cfg override wins.
         if action_abs_max is not None:
             self.action_abs_max = np.asarray(action_abs_max, dtype=np.float32)
         else:
@@ -122,8 +120,8 @@ class PushtZarr:
 def build_pusht_zarr(cfg) -> PushtZarr:
     """Construct a :class:`PushtZarr` from a dataset cfg.
 
-    Resolves the replay-buffer path as ``cfg.pusht_zarr_root / pusht_cchi_v7_replay.zarr``
-    (okto pusht_dataset.py:138), joint indices from ``cfg.qpos_indices`` ([0, 1]),
+    Resolves the replay-buffer path as ``cfg.pusht_zarr_root / pusht_cchi_v7_replay.zarr``,
+    joint indices from ``cfg.qpos_indices`` ([0, 1]),
     and the state bounds from ``cfg.state_q_min/state_q_max`` if present (else zarr).
     The ``action_abs_max`` uses the model's 99.5-percentile default (NOT cfg
     ``action_percentile``, which drives the separate symmetric_percentile action

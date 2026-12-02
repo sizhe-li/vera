@@ -1,4 +1,4 @@
-"""Jacobian-IDM dataset — separate-view output (replaces okto datasets/action/*).
+"""Jacobian-IDM dataset — separate-view output.
 
 Thin wrapper: forces ``layout="separate"`` so ``rgb`` is ``[T, V, C, H, W]`` (or ``[T, C, H, W]``
 when single-view), which is what the Jacobian transformer ingests (views as their own dimension).

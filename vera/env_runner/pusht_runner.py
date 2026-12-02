@@ -13,7 +13,7 @@ import tqdm
 from vera.env_runner.base_runner import BaseRunner, BaseRunnerCfg, rr
 from vera.env_runner.env_wrappers.pusht_image_env import PushTImageEnv
 from vera.policy.base_policy import BasePolicy, PolicyObservation, PolicyOutput
-from vera.utils.logging import cyan
+from vera.utils.print_utils import cyan
 
 
 @dataclass
@@ -23,18 +23,21 @@ class PushtRunnerCfg(BaseRunnerCfg):
     num_env_train: int = 10
     num_env_eval: int = 5
     max_episode_steps: int = 200
+    # coverage above which the env ends an episode; it also normalizes the env reward
+    success_threshold: float = 0.82
 
     n_repeat: int = 1  # action repeat
     action_scale: float = 1.0  # scale policy output to env action range
     # Jacobian path: v_cmd from MotionPolicy needs *25 to reach env-pixel-velocity
-    # units (hero tuning baked it in). IDM eval should override to 1.0 since
-    # IDM outputs are already in env-action units.
+    # units; the value comes from tuning the released PushT recipe. IDM eval should
+    # override to 1.0 since IDM outputs are already in env-action units.
     actions_vel_scale: float = 25.0
     output_dir: str = "outputs/pusht_eval"
     save_videos: bool = True
     save_trajectory: bool = True
     save_rrd: bool = True
     video_fps: int = 20
+    log_step_debug: bool = False
 
 
 class PushTRunner(BaseRunner):
@@ -46,17 +49,7 @@ class PushTRunner(BaseRunner):
         device: torch.device = torch.device("cuda:0"),
     ) -> None:
         super().__init__(cfg, device)
-        self.pos_ref = None  # <-- NEW: per-env reference target position
-
-    @staticmethod
-    def _sanitize_run_tag(tag: str) -> str:
-        safe = []
-        for ch in tag.strip():
-            if ch.isalnum() or ch in ("-", "_", "."):
-                safe.append(ch)
-            else:
-                safe.append("_")
-        return "".join(safe).strip("._-") or "run"
+        self.pos_ref = None  # per-env reference target position
 
     def _save_video(self, frames: list[np.ndarray], path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -82,12 +75,13 @@ class PushTRunner(BaseRunner):
                 observation_height=252,
                 control_type="velocity",
                 render_action=False,
+                success_threshold=self.cfg.success_threshold,
             )
 
-            # 1️⃣ inject images closest to base env
+            # inject images closest to base env
             env = PushTImageEnv(base, render_size=252)
 
-            # 2️⃣ normal Gym wrappers outside of it
+            # normal Gym wrappers outside of it
             env = gym.wrappers.PassiveEnvChecker(env)
             env = gym.wrappers.OrderEnforcing(env)
             env = gym.wrappers.TimeLimit(
@@ -103,13 +97,37 @@ class PushTRunner(BaseRunner):
     # -------------------------------------------------------- #
     # Rollout
     # -------------------------------------------------------- #
-    def run(self, policy: BasePolicy, options=None, run_tag: str | None = None):
+    def _reset_to_states(self, starts) -> dict:
+        envs = self.env.envs
+        if len(starts) != len(envs):
+            raise ValueError(f"{len(starts)} start states for {len(envs)} envs")
+        per_env = [
+            env.reset(options={"reset_to_state": np.asarray(state, dtype=np.float64)})[0]
+            for env, state in zip(envs, starts)
+        ]
+        return {key: np.stack([obs[key] for obs in per_env]) for key in per_env[0]}
+
+    def run(
+        self,
+        policy: BasePolicy,
+        options=None,
+        run_tag: str | None = None,
+        starts=None,
+        sampler_seed: int | None = None,
+    ):
         """Run one episode for all vectorized envs using the given policy.
 
         Args:
             policy (BasePolicy): The policy to use for action prediction.
-            options (dict, optional): Additional options for environment reset.
+            options (dict, optional): ``{"reset_to_state": state}`` starts every env from ``state``.
             run_tag (str, optional): Extra tag appended to the output folder name.
+            starts (sequence, optional): One start state per env,
+                ``[agent_x, agent_y, block_x, block_y, block_angle]``.
+            sampler_seed (int, optional): Passed to ``policy.reset``; ``RemotePolicy`` sends it
+                to the server, which seeds its sampler with it.
+
+        The result's ``coverage`` holds, per env, the goal coverage after each step until the
+        env's episode ended.
         """
 
         env = self.env
@@ -119,14 +137,18 @@ class PushTRunner(BaseRunner):
         n_eval = self.cfg.num_env_eval
         n_envs = n_train + n_eval
         max_steps = self.cfg.max_episode_steps // self.cfg.n_repeat
-        starting_seed = 1
 
-        # Reset envs & policy
-        seeds = np.arange(n_envs) + starting_seed
-        seeds = [int(s) for s in seeds]  # force python ints
-
-        obs, info = env.reset(seed=seeds, options=options)
-        policy.reset()
+        if starts is None:
+            if not options or options.get("reset_to_state") is None:
+                raise ValueError(
+                    "PushTRunner.run needs start states: starts=[...] or options={'reset_to_state': ...}"
+                )
+            starts = [options["reset_to_state"]] * n_envs
+        obs = self._reset_to_states(starts)
+        if sampler_seed is None:
+            policy.reset()
+        else:
+            policy.reset(sampler_seed=sampler_seed)
 
         # agent positions from state: [agent_x, agent_y, block_x, block_y, angle]
         self.pos_ref = obs["state"][..., :2].copy()  # (n_envs, 2)
@@ -135,6 +157,7 @@ class PushTRunner(BaseRunner):
         episode_rewards = np.zeros(n_envs, dtype=np.float32)
         max_rewards = np.full(n_envs, -np.inf, dtype=np.float32)
         done_flags = np.zeros(n_envs, dtype=bool)
+        coverage = [[] for _ in range(n_envs)]
 
         videos = {"clean": [], "vis": [], "policy": []}
         traj = {
@@ -149,9 +172,6 @@ class PushTRunner(BaseRunner):
             "oflow_mean": [],
         }
         prev_q = None
-
-        # envs_videos = [obs["image"]]
-        # policy_videos = []
 
         for step_cnt in tqdm.trange(max_steps, desc="[PushTRunner] Rollout"):
 
@@ -178,23 +198,15 @@ class PushTRunner(BaseRunner):
             # -------------------------------------------------- #
             # You can think of dt_outer = 1 "step unit"; scaling is absorbed into vel_gain/action_scale.
             dt_outer = 1.0
-            # self.pos_ref = self.pos_ref + v_cmd * dt_outer
             # current pusher position from env
             pos_env = obs["state"][..., :2]  # (n_envs, 2)
-            # flip v_cmd [0, 1]
-            # v_cmd[:, [0, 1]] = v_cmd[:, [1, 0]]
             pos_pred = pos_env + v_cmd * dt_outer
 
-            # pos_pred[:] = np.array([252.0, 50.0])[
-            #     None, :
-            # ]  # TESTING: always go to center
+            if self.cfg.log_step_debug:
+                print(
+                    f"[Step {step_cnt}] pos_env={pos_env[0]} v_cmd={v_cmd[0]} pos_pred={pos_pred[0]}"
+                )
 
-            print(
-                f"[Step {step_cnt}] pos_env={pos_env[0]} v_cmd={v_cmd[0]} pos_pred={pos_pred[0]}"
-            )
-
-            # proposed integrated reference
-            # pos_pred = self.pos_ref + v_cmd * dt_outer
             self.pos_ref = pos_pred
 
             # Clamp to workspace bounds [0, 512] x [0, 512]
@@ -204,13 +216,10 @@ class PushTRunner(BaseRunner):
             actions_pos = self.pos_ref.astype(np.float32)
             actions_vel = v_cmd.astype(np.float32) * self.cfg.actions_vel_scale
 
-            # actions_vel = v_cmd.astype(np.float32) * 20
-
             # -------------------------------------------------- #
             # Step the vectorized environment
             # -------------------------------------------------- #
             for j in range(self.cfg.n_repeat):
-                # obs, reward, terminated, truncated, info = env.step(actions_pos)
                 obs, reward, terminated, truncated, info = env.step(actions_vel)
 
             reward = np.asarray(reward, dtype=np.float32)
@@ -218,9 +227,14 @@ class PushTRunner(BaseRunner):
             truncated = np.asarray(truncated, dtype=bool)
             done = np.logical_or(terminated, truncated)
 
+            for i in np.flatnonzero(~done_flags):
+                # the vector env resets a finished env at once; its last step is in final_info
+                step_coverage = info["final_info"][i]["coverage"] if done[i] else info["coverage"][i]
+                coverage[i].append(float(step_coverage))
+
             # accumulate reward only for unfinished envs
             episode_rewards[~done_flags] += reward[~done_flags]
-            max_rewards = np.maximum(max_rewards, reward)
+            max_rewards[~done_flags] = np.maximum(max_rewards[~done_flags], reward[~done_flags])
             done_flags = np.logical_or(done_flags, done)
 
             q_curr = obs["state"].copy()
@@ -366,16 +380,13 @@ class PushTRunner(BaseRunner):
             else:
                 print("[PushTRunner] rerun SDK has no save() method; skipping RRD.")
 
-        # # for each key in video, stack along axis 1
-        # for key in videos.keys():
-        #     videos[key] = np.stack(videos[key], axis=1)  # (N_envs, T, H, W, 3)
-
         return {
             "train_returns": train_rews,
             "eval_returns": eval_rews,
             "videos": videos,
             "max_rewards": max_rewards,
             "max_reward_mean": float(np.mean(max_rewards)),
+            "coverage": coverage,
             "save_dir": str(save_dir) if save_dir is not None else None,
         }
 
@@ -383,6 +394,7 @@ class PushTRunner(BaseRunner):
 if __name__ == "__main__":
     import numpy as np
     import torch
+    from vera.eval.starts import load_starts
 
     # --------------------------------------------------
     # 1. Hand-crafted policy: always move straight right
@@ -392,8 +404,6 @@ if __name__ == "__main__":
             self.nu = nu
             self._action = torch.zeros(self.nu, dtype=torch.float32)
             # PushT: dx > 0 moves right
-            # self._action[0] = +0.5
-
             self._action[0] += 0.5
 
         def reset(self):
@@ -418,9 +428,10 @@ if __name__ == "__main__":
     # 3. Run parallel test rollout
     # --------------------------------------------------
     policy = AlwaysRightPolicy(nu=2)
+    starts = [s["state"] for s in load_starts("pusht", "development")[:5]]
 
     print("\n[TEST] Running parallel PushT vector rollout...")
-    results = runner.run(policy)
+    results = runner.run(policy, starts=starts)
 
     print("\n[TEST] Done.")
     print("Train returns:", results["train_returns"])

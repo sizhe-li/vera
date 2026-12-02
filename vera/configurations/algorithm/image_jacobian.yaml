@@ -1,6 +1,6 @@
 defaults:
   - base_pytorch_algo
-  - model: iiwa
+  - model: pusht_vggt_fusion_uv
 
 name: image_jacobian
 supervision: flow # options: flow, tracks, flow+tracks
@@ -25,11 +25,7 @@ compile: False
 optimizer:
   name: adamw
   weight_decay: 0.00001
-  optimizer_beta: [0.9, 0.99]
-
-  # lr_scheduler:
-  #   name: constant_with_warmup
-  #   num_warmup_steps: 5000
+  beta: [0.9, 0.99]
 
 logging:
   loss_freq: 100
@@ -40,13 +36,6 @@ logging:
   max_validation_samples: 1
   max_validation_frames: 4
   max_validation_views: 1
-
-  # n_metrics_frames: null
-  # metrics:
-  #   - fvd
-  # metrics_batch_size: 16
-  # sanity_generation: False # generate video samples during sanity check
-  # raw_dir: null
 
 checkpoint:
   reset_optimizer: False

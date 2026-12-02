@@ -1,22 +1,30 @@
-"""Launch the Vera policy server (new DreamZero-derived protocol).
+"""Launch the Vera policy server (websocket protocol adapted from DreamZero).
 
 Builds the two-stage policy for one embodiment via the factory, wraps it in a
-``VeraPolicyAdapter``, optionally enables the measured speedups (DiT teacache, default ON at
-the near-lossless threshold), and serves it over the websocket transport.
+``VeraPolicyAdapter``, enables DiT TeaCache on WAN planners (on by default), and serves it
+over the websocket transport.
 
     # DROID FR3, per-embodiment WAN + jacobian, teacache on (default)
     python -m vera.server.start_vera_server --embodiment droid --port 8000
 
-    # Allegro hand
-    python -m vera.server.start_vera_server --embodiment allegro --port 8001
+    # Allegro hand (no default planner or IDM)
+    python -m vera.server.start_vera_server --embodiment allegro --port 8001 \
+        --algo-config <planner folder>/algo_config.yaml --dynamics-run-id <IDM run id>
 
-    # Swap the planner to the omni model (one flag) + a text prompt
+    # Swap the planner (one flag), e.g. to the cross-embodiment omni-wan, + a text prompt
     python -m vera.server.start_vera_server --embodiment droid \
-        --algo-config /path/to/omni/algo_config.yaml --text "pick up the red block"
+        --algo-config <planner folder>/algo_config.yaml --text "pick up the red block"
 
-Speedups (measured: docs/SPEEDUP_REPORT.md). flash_attn is a property of the conda env (use
-the serving env). DiT teacache is enabled here by default at rel_l1_thresh=0.10 — the near-lossless
-operating point (~1.4x, PSNR 46 / LPIPS 0.09). DO NOT raise much past 0.15 (quality cliff).
+flash_attn is a property of the Python environment, not of this script. TeaCache skips the
+WAN DiT block loop and reuses its cached residual on denoising steps whose timestep modulation
+has changed little since the last computed step (accumulated relative L1 change below
+rel_l1_thresh), so WAN sampling is approximate. At the default 0.10 we measured about 1.4x
+faster sampling at PSNR 46 / LPIPS 0.09 against uncached samples, and quality dropped sharply
+above 0.15. --no-teacache turns it off; the PushT DFoT planner is not affected.
+
+A reset that carries ``sampler_seed`` seeds the samplers. --deterministic and
+--static-context-anneal are described in docs/ACTION_PATH.md; all of these settings are
+reported in the handshake metadata.
 """
 from __future__ import annotations
 
@@ -27,17 +35,30 @@ import os
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger("vera.start")
 
-# near-lossless teacache threshold (see docs/SPEEDUP_REPORT.md — knee is ~0.15).
+# TeaCache rel-L1 threshold (see the module docstring)
 DEFAULT_TEACACHE_THRESH = 0.10
+# Where DROID servers write their per-chunk debug dumps unless told otherwise (relative to the cwd)
+DEFAULT_DROID_DEBUG_DUMP_DIR = "outputs/droid_debug_dumps"
+
+
+def _debug_dump_dir(embodiment: str, debug_dump_dir: str | None, no_debug_dump: bool) -> str | None:
+    """Precedence: --no-debug-dump > --debug-dump-dir > $VERA_DEBUG_DUMP_DIR > on by default for
+    droid, so real-robot sessions are recorded without extra flags."""
+    if no_debug_dump:
+        return None
+    dump_dir = debug_dump_dir or os.environ.get("VERA_DEBUG_DUMP_DIR")
+    if dump_dir is None and embodiment == "droid":
+        dump_dir = DEFAULT_DROID_DEBUG_DUMP_DIR
+    return dump_dir
 
 
 def _enable_teacache(policy, thresh: float) -> bool:
     """Enable DiT teacache on the policy's WAN planner. Returns True if applied.
 
     The WAN algo is ``policy.motion_planner``; its DiT is ``.model`` (``._model.model`` for a
-    pipeline-wrapped planner). Non-WAN / AR planners that lack a WanModel are skipped (logged).
+    pipeline-wrapped planner). Planners that lack a WanModel are skipped (logged).
     """
-    from vera.video_model.algorithms.wan.dit_cache import enable_dit_cache
+    from vera.models.wan.dit_cache import enable_dit_cache
 
     planner = getattr(policy, "motion_planner", None)
     dit = getattr(planner, "model", None)
@@ -57,21 +78,36 @@ def main():
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--algo-config", default=None,
-                    help="WAN planner algo_config.yaml. Point at the omni config to swap models.")
-    ap.add_argument("--dynamics-run-id", default=None, help="jacobian/IDM wandb run id (per-embodiment default if unset)")
+                    help="WAN planner algo_config.yaml. Point at another planner's config to swap models.")
+    ap.add_argument("--dynamics-run-id", default=None,
+                    help="W&B run id of the jacobian/IDM, loaded when no local IDM checkpoint is found")
     ap.add_argument("--text", default=None, help="text conditioning prompt")
     ap.add_argument("--sample-steps", type=int, default=None, help="WAN denoise steps (default: yaml; deploy uses 10)")
     ap.add_argument("--no-teacache", action="store_true", help="disable DiT teacache speedup")
     ap.add_argument("--teacache-thresh", type=float, default=DEFAULT_TEACACHE_THRESH,
-                    help=f"teacache rel_l1 threshold (default {DEFAULT_TEACACHE_THRESH}; >0.15 hits a quality cliff)")
+                    help=f"teacache rel_l1 threshold (default {DEFAULT_TEACACHE_THRESH}; quality drops sharply above 0.15)")
+    ap.add_argument("--static-context-anneal", action="store_true",
+                    help="WAN planners: sample with hist_guidance=0 while the context frames are "
+                         "nearly static (off by default)")
     ap.add_argument("--debug-dump-dir", default=None,
                     help="per-chunk npz dump dir (default: $VERA_DEBUG_DUMP_DIR; droid defaults ON "
-                         "to /path/to/data/jacobian/vera_rollouts/droid_live)")
+                         f"to ./{DEFAULT_DROID_DEBUG_DUMP_DIR})")
     ap.add_argument("--no-debug-dump", action="store_true",
                     help="disable per-chunk debug dumps even for droid")
     ap.add_argument("--vis-port", type=int, default=0,
                     help="MJPEG live viewer port (0=off). Watch dream/tracks/actions at http://<host>:<vis-port>/")
+    ap.add_argument("--deterministic", action="store_true",
+                    help="deterministic cuDNN and torch algorithms where available (slower); "
+                         "ops without one log a warning")
     args = ap.parse_args()
+
+    if args.deterministic:
+        import torch
+        # cuBLAS needs a fixed workspace size to be deterministic; it must be set before CUDA starts
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        torch.use_deterministic_algorithms(True, warn_only=True)
 
     from vera.server.protocol.adapter_factory import make_adapter
     from vera.server.protocol.websocket_policy_server import WebsocketPolicyServer
@@ -80,7 +116,7 @@ def main():
     # adapter (initial + after a reload) so switching ckpts keeps the viewer alive.
     vis_hub = None
     if args.vis_port:
-        from vera.server.vis_server import VisHub, start_vis_server
+        from vera.server.vis import VisHub, start_vis_server
         vis_hub = VisHub()
         vis_hub.set_metadata({"embodiment": args.embodiment, "policy_port": args.port})
         start_vis_server(vis_hub, host=args.host, port=args.vis_port)
@@ -93,20 +129,17 @@ def main():
             embodiment, algo_config_path=algo_config, dynamics_run_id=dynamics_run_id,
             text=args.text, sample_steps=sample_steps, action_horizon=action_horizon,
             run_dir=f"vera_server_{embodiment}_{args.port}",
+            static_context_anneal=args.static_context_anneal,
         )
         if not args.no_teacache:
-            _enable_teacache(ad._policy, args.teacache_thresh)
+            if _enable_teacache(ad._policy, args.teacache_thresh):
+                ad.config.teacache = float(args.teacache_thresh)
         else:
             logger.info("[teacache] disabled by --no-teacache")
+        ad.config.deterministic = bool(args.deterministic)
         # Full-reproducibility rollout dumps (dreams/jacobians/flow per chunk) for
-        # live robot sessions. Precedence: --no-debug-dump > --debug-dump-dir >
-        # $VERA_DEBUG_DUMP_DIR > droid default-ON (live robot data is too precious
-        # to lose to a forgotten env var — NORA request, DEPLOY_LOG #11).
-        _dump_dir = args.debug_dump_dir or os.environ.get("VERA_DEBUG_DUMP_DIR")
-        if _dump_dir is None and embodiment == "droid":
-            _dump_dir = "/path/to/data/jacobian/vera_rollouts/droid_live"
-        if args.no_debug_dump:
-            _dump_dir = None
+        # live robot sessions.
+        _dump_dir = _debug_dump_dir(embodiment, args.debug_dump_dir, args.no_debug_dump)
         if _dump_dir:
             try:
                 ad._policy.configure_runtime(debug_dump_enabled=True, debug_dump_dir=_dump_dir)
@@ -116,12 +149,6 @@ def main():
         ad.vis_hub = vis_hub                         # attach viewer (None when --vis-port off)
         if vis_hub is not None:                      # params shown in the viewer's top bar
             c = ad.config
-            eff_steps = sample_steps                  # None -> read the actual value from the built policy
-            if eff_steps is None:
-                try:
-                    eff_steps = int(ad._policy.cfg.motion_planner.diffusion_sampling_timesteps)
-                except Exception:
-                    eff_steps = None
             vis_hub.set_metadata({
                 "embodiment": c.embodiment,
                 "planner_model": c.planner_model,
@@ -129,8 +156,8 @@ def main():
                 "action_horizon": int(c.action_horizon),
                 "control_hz": round(1.0 / c.control_dt, 1) if c.control_dt else None,
                 "action_space": c.action_space,
-                "sample_steps": int(eff_steps) if eff_steps is not None else "yaml",
-                "teacache_thresh": (None if args.no_teacache else float(args.teacache_thresh)),
+                "sample_steps": c.sample_steps if c.sample_steps is not None else "yaml",
+                "teacache_thresh": c.teacache,
                 "git": (c.git_head or "")[:8] + (" (dirty)" if c.git_dirty else ""),
             })
         return ad

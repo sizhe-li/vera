@@ -5,6 +5,7 @@ before they are consumed by the Allegro runner / environment path.
 
 from typing import Any, Dict
 from dataclasses import dataclass
+import logging
 import warnings
 
 from einops import rearrange
@@ -17,12 +18,14 @@ from vera.datasets.normalization import (
     compute_jacobian_action_scales,
     get_flow_normalization_metadata,
 )
-from vera.utils import alltracker, visualize_tracks
+from vera.tracking import visualization as alltracker
+from vera.utils import visualize_tracks
 from vera.utils.jacobian_utils import visualize_jacobian
 
-from .base_policy import PolicyObservation, PolicyOutput
+from .base_policy import PolicyObservation
 from .motion_policy import MotionPolicy, MotionPolicyCfg
 
+logger = logging.getLogger(__name__)
 
 @dataclass
 class MotionPolicyAllegroCfg(MotionPolicyCfg):
@@ -80,7 +83,7 @@ class MotionPolicyAllegro(MotionPolicy):
                         f"track_sample_indices={record.get('track_sample_indices')}",
                     ]
                 )
-        print(" ".join(fields), flush=True)
+        logger.info(" ".join(fields))
 
     def get_wire_metadata(self) -> Dict[str, Any]:
         meta = self.get_dynamics_normalization_metadata()
@@ -391,7 +394,7 @@ class MotionPolicyAllegro(MotionPolicy):
                     xy_min = torch.zeros(2, device=xy_src.device)
                     xy_max = torch.zeros(2, device=xy_src.device)
                     disp_mean = torch.zeros((), device=xy_src.device)
-                print(
+                logger.info(
                     "[MotionPolicyAllegro] track resize "
                     f"source_rgb_shape={tuple(source_rgb.shape)} "
                     f"track_image_size={tracks.get('image_size')} "
@@ -402,8 +405,7 @@ class MotionPolicyAllegro(MotionPolicy):
                     f"valid_frac={float(valid_dbg.float().mean().item()):.4f} "
                     f"valid_xy_min=({float(xy_min[0].item()):.1f},{float(xy_min[1].item()):.1f}) "
                     f"valid_xy_max=({float(xy_max[0].item()):.1f},{float(xy_max[1].item()):.1f}) "
-                    f"disp_norm_mean={float(disp_mean.item()):.3f}",
-                    flush=True,
+                    f"disp_norm_mean={float(disp_mean.item()):.3f}"
                 )
             idx_src = (
                 track_frame["idx_src"]
@@ -480,85 +482,6 @@ class MotionPolicyAllegro(MotionPolicy):
         self._mark_actions_already_physical(action_tensor.shape[1])
         return action_tensor, vis_frames
 
-    def _flow_to_action(self, obs: PolicyObservation, flow: Tensor) -> PolicyOutput:
-        source_view_widths = self._source_view_widths_for_obs(obs, int(flow.shape[-1]))
-        policy_outputs = self._post_process_flow(flow, source_view_widths)
-        policy_outputs["context_rgb"] = torch.stack(
-            list(self._queues["observation.images"]), dim=1
-        )
-        motion_plan = policy_outputs["motion_plan"].reshape(flow.shape[0], -1)
-        J = self._denormalize_allegro_jacobian_flat(self.compute_jacobian(obs))
-        flow_mag = policy_outputs["motion_plan"].norm(dim=-1)
-        flow_stats = {
-            "flow_mag_min": flow_mag.min(dim=1).values.detach().cpu().numpy(),
-            "flow_mag_max": flow_mag.max(dim=1).values.detach().cpu().numpy(),
-            "flow_mag_mean": flow_mag.mean(dim=1).detach().cpu().numpy(),
-        }
-        weights = (
-            (flow_mag > self.cfg.controller.weight_flow_thresh).float()
-            if self.cfg.controller.weight_flow_thresh > 0
-            else None
-        )
-        control_mask = self._control_motion_mask(
-            obs,
-            self.image_size_dynamics_model[0],
-            self._dynamics_view_widths(len(source_view_widths)),
-            device=motion_plan.device,
-            dtype=motion_plan.dtype,
-        )
-        control_mask = control_mask.unsqueeze(0).expand(motion_plan.shape[0], -1)
-        weights = control_mask if weights is None else weights
-        if weights is not None and weights.shape[1] != J.shape[1]:
-            factor = J.shape[1] // weights.shape[1]
-            if factor > 0 and weights.shape[1] * factor == J.shape[1]:
-                weights = weights.repeat_interleave(factor, dim=1)
-            else:
-                raise ValueError(
-                    f"weights/J mismatch: weights={weights.shape} J={J.shape}"
-                )
-        if weights is not None:
-            weights = weights * control_mask
-        runtime_controller = self._runtime_controller_params()
-        du, ctrl_metrics = self.controller.solve(
-            J,
-            motion_plan,
-            weights,
-            lam_override=float(runtime_controller["lam_runtime"]),
-        )
-        du_pre_clip = self._apply_runtime_action_scaling(du, runtime_controller)
-        du = du_pre_clip.clamp(
-            -self.cfg.controller.clip_du, self.cfg.controller.clip_du
-        )
-        self._mark_actions_already_physical(1)
-        du_final = self.get_final_action(du)
-        action_debug = self._build_action_debug_info(du_pre_clip, du, du_final)
-        policy_debug = self._collect_policy_debug_info(action_debug)
-        self._build_action_feedback_payload(obs, action_debug)
-        policy_vis = None
-        if obs.rgb_vis is not None:
-            policy_outputs["jacobian"] = J
-            policy_vis = self._make_policy_vis(
-                obs,
-                policy_outputs,
-                action_debug=policy_debug.get("action_debug"),
-                gripper_debug=policy_debug.get("gripper_debug"),
-            )
-        info = {
-            "controller_metrics": ctrl_metrics,
-            "motion_plan": motion_plan,
-            "flow_stats": flow_stats,
-            "control_view_keys": self.cfg.control_view_keys,
-            "policy_vis": policy_vis,
-        }
-        info.update(policy_debug)
-        adaptive_debug = self._adaptive_debug_info()
-        if adaptive_debug is not None:
-            info["adaptive_controller"] = adaptive_debug
-        return PolicyOutput(
-            action=du_final.cpu().numpy(),
-            info=info,
-        )
-
     def _allegro_jacobian_grid_cols(self, cmd_dim: int) -> int:
         if cmd_dim % 4 == 0:
             return 4
@@ -615,100 +538,6 @@ class MotionPolicyAllegro(MotionPolicy):
             )
             compact_panel = media.resize_image(compact_panel, shape=(target_h, target_w))
         return compact_panel
-
-    def _make_policy_vis(
-        self,
-        obs: PolicyObservation,
-        policy_outputs: Dict[str, Tensor],
-        *,
-        action_debug: dict[str, Any] | None = None,
-        gripper_debug: dict[str, Any] | None = None,
-    ) -> np.ndarray:
-        assert obs.rgb_vis is not None, "rgb_vis required for policy visualization"
-        vis_h, vis_w = self.image_size_motion_planner
-        jac_h, jac_w = self._concat_dynamics_size(self._obs_view_count(obs))
-        jacobian_raw = policy_outputs.get("jacobian")
-        jacobian = (
-            rearrange(
-                jacobian_raw,
-                "b (h w s) c -> b c s h w",
-                h=jac_h,
-                w=jac_w,
-            )
-            if jacobian_raw is not None
-            else None
-        )
-
-        vis_batch = []
-        for batch_idx in range(obs.rgb_vis.shape[0]):
-            curr_track = policy_outputs["curr_track"][batch_idx]
-            trgt_track = policy_outputs["trgt_track"][batch_idx]
-
-            vis_policy_output = media.resize_image(
-                (obs.rgb_vis[batch_idx].copy() * 255).clip(0, 255).astype(np.uint8),
-                shape=(vis_h, vis_w),
-            )
-            vis_policy_output = self._annotate_control_views(obs, vis_policy_output)
-            action_final = self._select_debug_batch_value(
-                None if action_debug is None else action_debug.get("action_final"),
-                batch_idx,
-            )
-            vis_policy_output = self._draw_action_on_frame(
-                vis_policy_output,
-                None if action_final is None else np.asarray(action_final),
-            )
-
-            vis_policy_output = visualize_tracks.draw_curr_trgt_tracks(
-                obs=vis_policy_output,
-                curr_track=curr_track,
-                trgt_track=trgt_track,
-                curr_visible=torch.ones_like(curr_track[..., 0]),
-                point_radius=1,
-                point_color=(0, 0, 0),
-                arrow_color=(0, 255, 0),
-                arrow_thickness=1,
-                sparsity=self.cfg.vis_track_sparsity,
-            )
-
-            if jacobian is not None:
-                vis_jacobian = self._make_compact_allegro_jacobian_panel(
-                    jacobian[batch_idx : batch_idx + 1],
-                    target_h=vis_policy_output.shape[0],
-                )
-                vis = np.concatenate([vis_policy_output, vis_jacobian], axis=1)
-            else:
-                vis = vis_policy_output
-            context_strip = self._make_context_strip(
-                obs,
-                policy_outputs.get("context_rgb"),
-                target_width=vis.shape[1],
-                max_height=max(40, vis_h // 4),
-            )
-            panel_titles_top = ["current + tracks"]
-            if jacobian is not None:
-                panel_titles_top.append("jacobian")
-            header = self._make_policy_vis_header(
-                obs,
-                panel_titles=panel_titles_top,
-                step_index=getattr(obs, "step_index", None),
-                width=vis.shape[1],
-            )
-            footer = self._render_text_panel(
-                vis.shape[1],
-                self._make_action_hud_lines(
-                    batch_idx=batch_idx,
-                    action_debug=action_debug,
-                    gripper_debug=gripper_debug,
-                ),
-                background=(14, 14, 14),
-            )
-            stacked_panels = [
-                panel for panel in (context_strip, header, vis, footer) if panel is not None
-            ]
-            vis = np.concatenate(stacked_panels, axis=0)
-            vis_batch.append(vis.astype(np.float32) / 255.0)
-
-        return np.stack(vis_batch, axis=0)
 
     def _make_policy_vis_joint(
         self,

@@ -1,10 +1,8 @@
-"""Unified dataset registry — the Phase-3 *unify* seam.
+"""Unified dataset registry.
 
-Replaces ``okto.datasets.registry``. Where okto registered many concrete dataset
-classes keyed by name and instantiated ``cls(cfg, stage=stage)``, vera has ONE
-dataset system (``vera.datasets.core`` + :class:`IDMDataset` / :class:`VideoModelDataset`).
-``build_dataset`` is the single factory that bridges a Hydra dataset cfg node onto
-that composed core: it picks a :class:`Source` / :class:`ViewLoader` by ``cfg.name``,
+There is one dataset system (``vera.datasets.core`` + :class:`IDMDataset` /
+:class:`VideoModelDataset`), with no per-dataset classes. ``build_dataset`` is the
+factory that bridges a Hydra dataset cfg node onto that composed core: it picks a :class:`Source` / :class:`ViewLoader` by ``cfg.name``,
 maps the cfg fields onto a :class:`DatasetConfig`, and selects the dataset class by
 layout (``"tiled"`` -> video model, else separate-view IDM).
 
@@ -23,16 +21,16 @@ from vera.datasets.core.sources import (
     DroidSource,
     AllegroSimSource,
     AllegroRealSource,
+    LongFormatVideoSource,
     MimicgenSource,
     PackedSource,
 )
 from vera.datasets.core.view_loader import ViewLoader, DroidViewLoader, PackedViewLoader
 
-# Optional keyed registry kept for API-compat with code that imported
-# ``register_dataset`` / ``DATASET_REGISTRY`` from okto. The unified path does not
-# need it, but exposing it avoids breaking incidental imports.
+# Keyed registry kept for code that imports ``register_dataset`` / ``DATASET_REGISTRY``.
+# build_dataset does not use it.
 try:
-    from vera.utils.registry import Registry  # ported in Phase 2
+    from vera.utils.registry import Registry
     DATASET_REGISTRY = Registry("dataset")  # type: ignore[call-arg]
     register_dataset = DATASET_REGISTRY.register
 except Exception:  # pragma: no cover - registry is optional for the unified path
@@ -63,9 +61,8 @@ _SOURCES: Dict[str, Tuple[Type[Source], Type[ViewLoader]]] = {
 def resolve_dataset_cfg(cfg: Any) -> Any:
     """Normalize a dataset cfg node.
 
-    okto resolved a Hydra node into a typed dataclass here; the unified path reads
-    the node directly (OmegaConf attribute access), so this is an identity hook kept
-    for call-site compatibility and future typed resolution.
+    The node is read directly (OmegaConf attribute access), so this is an identity
+    hook kept for existing callers.
     """
     return cfg
 
@@ -84,18 +81,15 @@ def _get(cfg: Any, key: str, default: Any = None) -> Any:
 
 
 # Packed (action / IDM) datasets — JPEG RGB + qint8_zstd flow + SE3-finite-diff du,
-# stored as one .npz per episode (okto_packed format). These are now served by the
-# SELF-CONTAINED unified core (PackedSource + PackedViewLoader + UnifiedDataset action
-# path) with NO ``import okto`` — the okto bridge was removed once every embodiment
-# reached byte-for-byte parity with the legacy loaders (du vs okto, videos vs flow-planner).
-_PACKED_NAMES = {"robomimic", "mimicgen", "iiwa", "pusht", "drake_allegro", "droid"}
+# stored as one .npz per episode (packed v1 format). They are served by the unified
+# core (PackedSource + PackedViewLoader + UnifiedDataset action path).
+_PACKED_NAMES = {"robomimic", "mimicgen", "pusht", "drake_allegro", "droid"}
 
-# Default action_mode per packed dataset name (mirrors okto's per-dataset
-# self.action_model selection). A cfg may override via an explicit ``action_mode``.
+# Default action_mode per packed dataset name. A cfg may override via an explicit
+# ``action_mode``.
 _DEFAULT_ACTION_MODE = {
     "robomimic": "se3_quat",
     "mimicgen": "se3_quat",
-    "iiwa": "se3_quat",
     "drake_allegro": "qpos_delta",
     "droid": "droid_se3",
     "pusht": "pusht_pos_cmd",
@@ -115,8 +109,8 @@ def _cfg_keys(cfg: Any):
 
 
 def _is_mixture_cfg(cfg: Any) -> bool:
-    """A mixture cfg carries one or more ``subset/<name>`` child nodes (flow-planner
-    combined_4env layout). MixtureDataset reads ``subset/*`` + per-split ``weight``.
+    """A mixture cfg carries one or more ``subset/<name>`` child nodes (as in
+    combined_4env). MixtureDataset reads ``subset/*`` + per-split ``weight``.
 
     Detected structurally so a mixture is routed regardless of its ``name`` and never
     collides with a concrete embodiment Source. A cfg with no ``subset/*`` key is a
@@ -150,9 +144,9 @@ def _as_list(val: Any) -> Any:
 def _build_packed_core_dataset(
     cfg: Any, *, stage: str
 ) -> UnifiedDataset:
-    """Self-contained packed (IDM) dataset — no okto import.
+    """Packed (IDM) dataset.
 
-    Maps an okto-style packed dataset cfg node (robomimic/mimicgen/iiwa/pusht) onto
+    Maps a packed dataset cfg node (robomimic/mimicgen/pusht) onto
     PackedSource + PackedViewLoader + UnifiedDataset's action path, deriving ``du``
     (SE3 finite-diff) and applying action/flow normalization. All numeric specifics
     (views, image size, normalization scales) come from the cfg, not hardcoded.
@@ -177,8 +171,8 @@ def _build_packed_core_dataset(
     layout = str(_get(cfg, "layout", "separate"))
 
     # Resolve action_mode: explicit cfg field wins; else the per-name default.
-    # okto's droid cfg uses {joint, joint_delta, se3_delta}; map se3_delta -> droid_se3
-    # (joint/joint_delta are not ported in this reduced registry — they raise clearly).
+    # A droid cfg may say se3_delta, which maps to droid_se3. joint/joint_delta have no
+    # action model here and raise in resolve_action_model.
     raw_action_mode = _get(cfg, "action_mode")
     if raw_action_mode is not None:
         _droid_map = {"se3_delta": "droid_se3", "se3_quat": "se3_quat",
@@ -267,15 +261,33 @@ def _build_packed_core_dataset(
     return dataset_cls(source, view_loader, dcfg, seed=int(_get(cfg, "seed", 0)))
 
 
+def _make_source(
+    source_cls: Type[Source],
+    data_root: Any,
+    *,
+    name: str,
+    metadata_path: Any,
+    concat_views: Any,
+) -> Source:
+    """Construct a registered Source with the arguments its class takes."""
+    if issubclass(source_cls, PackedSource):
+        # Pass the cfg name so NATIVE_FPS resolves for the right embodiment (not the
+        # 'robomimic' default), and pin the view order from the cfg.
+        return source_cls(data_root, name=name, views=concat_views)
+    if issubclass(source_cls, (DroidSource, LongFormatVideoSource)):
+        return source_cls(data_root, metadata_path=metadata_path, concat_views=concat_views)
+    return source_cls(data_root)
+
+
 def build_dataset(
     cfg: Any,
     *,
-    stage: Literal["training", "validation", "test", "train", "val", "test"],
+    stage: Literal["training", "validation", "test", "train", "val"],
 ) -> UnifiedDataset:
     """Bridge a dataset cfg node onto the unified core datasets.
 
-    stage is accepted for API-compat (okto used it for split-specific behavior);
-    split handling now lives in the cfg / frame sampler, so it is currently advisory.
+    ``stage`` picks the split for a mixture cfg. For other cfgs, split handling
+    lives in the cfg and the frame sampler, and ``stage`` is not used.
     """
     import os
 
@@ -295,14 +307,14 @@ def build_dataset(
         split = "validation" if str(stage) in ("validation", "val", "test") else "training"
         return MixtureDataset(cfg, split=split)  # type: ignore[return-value]
 
-    # Layout-first routing: a ``tiled`` cfg is always the video-model (WAN/OMNI)
+    # Layout-first routing: a ``tiled`` cfg is always the video-model (WAN)
     # raw-video path, even for a name (mimicgen/droid) that ALSO has a packed/IDM
     # variant. The packed path below is the ``separate``-layout default for those
     # names. This lets the same embodiment name serve both consumers by cfg.layout.
     layout_hint = str(_get(cfg, "layout", "")).lower()
     is_video_cfg = layout_hint == "tiled" and name in _SOURCES
 
-    # Packed (IDM) datasets: the self-contained core path (no okto).
+    # Packed (IDM) datasets.
     if name in _PACKED_NAMES and not is_video_cfg:
         return _build_packed_core_dataset(cfg, stage=str(stage))
 
@@ -310,14 +322,13 @@ def build_dataset(
         raise NotImplementedError(
             f"vera.datasets has no unified core Source/ViewLoader for dataset "
             f"'{name}'. Available: {sorted(_SOURCES)}. Add one in vera/datasets/core "
-            f"and register it in registry._SOURCES (Phase-3 continuation)."
+            f"and register it in registry._SOURCES."
         )
     source_cls, view_loader_cls = _SOURCES[name]
 
     layout = str(_get(cfg, "layout", "tiled"))
     height = int(_get(cfg, "height", 128))
-    # Video model: per_view_w = canvas_width // n_view_slots (flow-planner
-    # _load_video_concat: per_view_w = self.width // (pad_views_to or len(concat_views))).
+    # Video model: per_view_w = width // (pad_views_to or len(concat_views)).
     # The OUTER `width` may be the padded canvas (e.g. 576) so it must NOT be used as
     # per_view_w directly; use the subset's native `width` and its view count.
     concat_views = _get(cfg, "concat_views")
@@ -335,12 +346,9 @@ def build_dataset(
     else:
         per_view_w = int(_get(cfg, "width", 192))
 
-    # Source/target fps: flow-planner stride = download.override_fps // cfg.fps, with
-    # the SOURCE fps stamped into each record (record["fps"] = override_fps). vera's
-    # sampler derives stride from episode.native_fps (the CSV `fps` column) // target_fps.
-    # For mimicgen/allegro_sim CSV fps == override_fps so the two agree; for
-    # allegro_real/droid where the CSV fps may differ from override_fps, set
-    # `temporal_stride` explicitly in the cfg (see configs) to match exactly.
+    # Source/target fps: the sampler derives the stride as episode.native_fps (the CSV
+    # `fps` column) // target_fps. A cfg can set `temporal_stride` explicitly instead
+    # (droid_flow in combined_4env does).
     target_fps = _get(cfg, "fps") if layout == "tiled" else _get(cfg, "target_fps", _get(cfg, "fps"))
 
     dcfg = DatasetConfig(
@@ -361,21 +369,13 @@ def build_dataset(
     )
 
     data_root = _get(cfg, "data_root", _get(cfg, "root_dir", _get(cfg, "root", ".")))
-    metadata_path = _get(cfg, "metadata_path")
-    # LongFormatVideoSource (allegro/mimicgen) takes metadata_path + concat_views;
-    # DroidSource (wide CSV) takes only data_root. Pass kwargs tolerantly.
-    try:
-        source = source_cls(
-            data_root, metadata_path=metadata_path, concat_views=concat_views
-        )
-    except TypeError:
-        # PackedSource signature is (data_root, *, name=None, views=None): pass the
-        # cfg name so NATIVE_FPS resolves for the right embodiment (not the
-        # 'robomimic' default) and pin the view order from the cfg.
-        try:
-            source = source_cls(data_root, name=name, views=concat_views)
-        except TypeError:
-            source = source_cls(data_root)
+    source = _make_source(
+        source_cls,
+        data_root,
+        name=name,
+        metadata_path=_get(cfg, "metadata_path"),
+        concat_views=concat_views,
+    )
     view_loader = view_loader_cls(height=height, per_view_w=per_view_w)
 
     dataset_cls: Type[UnifiedDataset] = (

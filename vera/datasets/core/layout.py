@@ -10,12 +10,11 @@ Both layouts are produced from the **same** padded per-view list, so the invaria
 
     tiled == cat([separate[:, v] for v in range(V)], dim=-1)
 
-holds by construction. This is what the ``combined_4env`` 14B run violated: DROID was routed to a
-single-view loader (``DroidVideoDataset``) instead of the multiview one, silently producing one
-stretched view. Here the layout is an explicit, tested argument — not an accident of class routing.
+holds by construction. The layout is an explicit, tested argument, so a multiview source cannot
+end up as one stretched view because it was routed to a single-view loader.
 
-``pad_views_to`` + ``pad_position='right'`` reproduce flow-planner's black-pad-right for subsets with
-fewer than the canvas's view slots (e.g. 2-view MimicGen padded into a 3-slot canvas).
+``pad_views_to`` + ``pad_position='right'`` black-pad on the right for subsets with fewer than the
+canvas's view slots (e.g. 2-view MimicGen padded into a 3-slot canvas).
 """
 
 from __future__ import annotations
@@ -83,12 +82,11 @@ def to_tiled(views: Sequence[torch.Tensor]) -> torch.Tensor:
 def pad_to_width(frame: torch.Tensor, pad_to_width: int | None, pad_position: str = "right") -> torch.Tensor:
     """Black-pad a tiled ``[..., H, W]`` tensor on the width axis up to ``pad_to_width``.
 
-    Port of flow-planner ``droid_flow.py::_load_video_concat`` lines 822-837: a mixture
-    that combines subsets of different native widths (combined_4env: DROID 576,
+    A mixture that combines subsets of different native widths (combined_4env: DROID 576,
     allegro_sim 384, allegro_real/mimicgen 256) right-pads each subset's post-concat
     frame to a common canvas. Padding happens BEFORE [-1,1] normalize, so the padded
     region sits at the same value as the missing-view (``pad_views``) black panels.
-    ``pad_position='center'`` splits the extra width evenly (matches flow-planner).
+    ``pad_position='center'`` splits the extra width evenly.
     """
     if pad_to_width is None or frame.shape[-1] >= int(pad_to_width):
         return frame
@@ -117,7 +115,7 @@ def apply_layout(
     Args:
         layout: ``"separate"`` (IDM) or ``"tiled"`` (video model).
         pad_views_to: pad to this many view slots with black panels first (both layouts).
-        pad_position: where the black panels go (``"right"`` matches flow-planner).
+        pad_position: where the black panels go (``"right"`` or ``"left"``).
         squeeze_single: for ``separate`` only, drop the V dim when V==1.
     """
     if layout not in _LAYOUTS:

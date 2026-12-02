@@ -1,0 +1,8 @@
+# @DPT/S — smallest DPT: small backbone, 2 stages (out_indices 1,4) + small neck
+algorithm:
+  model:
+    image_size: ${dataset.resolution}
+    backbone_preset: small
+    out_indices: [1, 4]
+    neck_hidden_sizes: [128, 128]
+    # reassemble_factors default [1, 2] for 2 stages

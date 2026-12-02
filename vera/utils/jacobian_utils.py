@@ -1,40 +1,20 @@
-from math import sqrt
 from typing import Dict, List, Optional, Tuple, Union
 
 import cv2
 import numpy as np
-import plotly.graph_objects as go
 import torch
-from einops import einsum, rearrange, reduce
-from jaxtyping import Float
-from torch import Tensor
+from einops import einsum, rearrange
 
 JACOBIAN_COLORMAP: Dict[str, List[List[float]]] = {
     "pusher": [
         [0, 1, 0],
         [0, 0, 1],
     ],
-    "planar_hand": [
-        [1, 0, 0],
-        [0, 0, 1],
-        [0, 1, 0],
-        [1, 0, 1],
-        [1, 0.5, 1],
-        [0.5, 0.5, 1],
-    ],
-    "shadow_finger": [
-        [1, 0, 0],
-        [0, 0, 1],
-        [0, 1, 0],
-        [1, 0, 1],
-    ],
     "eef_gripper": [
-        # Pastel palette anchored on user picks #f8f0af, #c1faf7, #e0fee0.
-        # Built via build_pastel_palette.py (HSL L~0.88, S~0.85, evenly-spaced hues).
         [0.9886, 0.8282, 0.8282],   # #fcd3d3 — pastel pink
-        [0.9725, 0.9412, 0.6863],   # #f8f0af — anchor: pastel yellow
-        [0.8784, 0.9961, 0.8784],   # #e0fee0 — anchor: pastel mint
-        [0.7569, 0.9804, 0.9686],   # #c1faf7 — anchor: pastel cyan
+        [0.9725, 0.9412, 0.6863],   # #f8f0af — pastel yellow
+        [0.8784, 0.9961, 0.8784],   # #e0fee0 — pastel mint
+        [0.7569, 0.9804, 0.9686],   # #c1faf7 — pastel cyan
         [0.8282, 0.9199, 0.9886],   # #d3ebfc — pastel sky
         [0.7915, 0.7157, 0.9812],   # #cab7fa — pastel lavender
         [0.9886, 0.8282, 0.9657],   # #fcd3f6 — pastel magenta
@@ -49,41 +29,6 @@ JACOBIAN_COLORMAP: Dict[str, List[List[float]]] = {
         [1.0, 1.0, 0.0],  # yellow
         [1.0, 0.0, 0.0],  # red (gripper)
     ],
-    "iiwa": [
-        [0.0, 0.5, 0.5],  # teal
-        [0.0, 1.0, 0.0],  # green
-        [0.8, 0.1, 0.1],  # dark red
-        [0.8, 0.0, 0.8],  # purple
-        [0.0, 0.8, 0.0],  # dark green
-        [1.0, 1.0, 0.0],  # yellow
-        # [1.0, 0.0, 0.0],  # red
-    ],
-    "ur5": [
-        [0.0, 0.5, 0.5],  # teal
-        [0.0, 1.0, 0.0],  # green
-        [0.8, 0.1, 0.1],  # dark red
-        [0.8, 0.0, 0.8],  # purple
-        [0.0, 0.8, 0.0],  # dark green
-        [1.0, 1.0, 0.0],  # yellow
-    ],
-    "leap": [
-        [0.0, 0.5, 0.5],  # teal
-        [0.0, 1.0, 0.0],  # green
-        [0.8, 0.1, 0.1],  # dark red
-        [0.8, 0.0, 0.8],  # magenta
-        [0.0, 0.8, 0.0],  # dark green
-        [1.0, 0.8, 0.0],  # orange
-        [1.0, 1.0, 0.0],  # yellow
-        [1.0, 0.0, 0.0],  # red
-        [0.0, 0.0, 1.0],  # blue
-        [0.5, 0.0, 0.5],  # purple
-        [0.6, 0.3, 0.0],  # brown
-        [0.0, 1.0, 1.0],  # cyan
-        [0.3, 0.3, 0.3],  # dark gray
-        [0.7, 0.7, 0.7],  # light gray
-        [0.4, 0.2, 0.6],  # indigo
-        [0.9, 0.6, 0.7],  # pink
-    ],
     "allegro": [
         [0.0, 0.5, 0.5],
         [0, 1, 0],
@@ -95,18 +40,16 @@ JACOBIAN_COLORMAP: Dict[str, List[List[float]]] = {
         [1, 0.0, 0.0],
     ],
     "drake_allegro": [
-        # Pastel palette anchored on user picks #f8f0af, #c1faf7, #e0fee0.
-        # 16 distinct hues evenly distributed on the wheel at HSL L~0.88, S~0.85
-        # (built via build_pastel_palette.py). Anchors land at slots 2, 5, 8.
+        # 16 distinct hues evenly distributed on the wheel at HSL L~0.88, S~0.85.
         [0.9886, 0.8282, 0.8282],   # #fcd3d3 — pastel pink
         [0.9812, 0.8152, 0.7157],   # #fad0b7 — pastel peach
-        [0.9725, 0.9412, 0.6863],   # #f8f0af — anchor: pastel yellow
+        [0.9725, 0.9412, 0.6863],   # #f8f0af — pastel yellow
         [0.9480, 0.9812, 0.7157],   # #f2fab7 — pastel chartreuse
         [0.9084, 0.9886, 0.8282],   # #e8fcd3 — pastel pear
-        [0.8784, 0.9961, 0.8784],   # #e0fee0 — anchor: pastel mint
+        [0.8784, 0.9961, 0.8784],   # #e0fee0 — pastel mint
         [0.8282, 0.9886, 0.8683],   # #d3fcdd — pastel honeydew
         [0.7157, 0.9812, 0.8816],   # #b7fae1 — pastel seafoam
-        [0.7569, 0.9804, 0.9686],   # #c1faf7 — anchor: pastel cyan
+        [0.7569, 0.9804, 0.9686],   # #c1faf7 — pastel cyan
         [0.7157, 0.8816, 0.9812],   # #b7e1fa — pastel sky
         [0.8282, 0.8683, 0.9886],   # #d3ddfc — pastel periwinkle
         [0.7489, 0.7157, 0.9812],   # #bfb7fa — pastel violet
@@ -114,77 +57,6 @@ JACOBIAN_COLORMAP: Dict[str, List[List[float]]] = {
         [0.9480, 0.7157, 0.9812],   # #f2b7fa — pastel pink-purple
         [0.9886, 0.8282, 0.9485],   # #fcd3f2 — pastel rose
         [0.9812, 0.7157, 0.8152],   # #fab7d0 — pastel watermelon
-    ],
-    "model_allegro": [
-        [0.0, 0.5, 0.5],
-        [0, 1, 0],
-        [0.8, 0.1, 0.1],
-        [0.8, 0.0, 0.8],
-        [0.0, 0.8, 0],
-        [1.0, 0.8, 0],
-        [1, 1, 0],
-        [1, 0.0, 0.0],
-    ],
-    "model_allegro_transformer": [
-        [0.0, 0.5, 0.5],
-        [0, 1, 0],
-        [0.8, 0.1, 0.1],
-        [0.8, 0.0, 0.8],
-        [0.0, 0.8, 0],
-        [1.0, 0.8, 0],
-        [1, 1, 0],
-        [1, 0.0, 0.0],
-    ],
-    "model_hsa": [
-        [0.9, 0.0, 0.0],
-        [0.0, 0.9, 0.0],
-        [0, 0, 1.0],
-        [0.8, 0.0, 1.0],
-    ],
-    "pneumatic_hand_only": [
-        [0, 0, 1],
-        [0.9, 0.2, 0.0],
-        [0, 0.9, 0],
-        [1.0, 0.0, 1.0],
-        [0.07, 0.63, 0.49],
-        [0.35, 0.56, 0.14],
-    ],
-    "visualmimic_se3": [
-        [1.0, 0.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [0.0, 0.0, 1.0],
-        [1.0, 1.0, 0.0],
-        [1.0, 0.0, 1.0],
-        [0.0, 1.0, 1.0],
-    ],
-    "visualmimic_joint23": [
-        # Legs / hips (1-6): warm tones
-        [1.0, 0.0, 0.0],   # red
-        [1.0, 0.4, 0.0],   # orange
-        [1.0, 0.7, 0.0],   # amber
-        [1.0, 1.0, 0.0],   # yellow
-        [0.8, 0.0, 0.0],   # dark red
-        [1.0, 0.6, 0.3],   # coral
-        # Torso / spine (7-12): greens, teals
-        [0.0, 1.0, 0.0],   # green
-        [0.0, 0.8, 0.2],   # dark green
-        [0.0, 1.0, 0.5],   # spring green
-        [0.0, 0.9, 0.9],   # teal
-        [0.2, 1.0, 0.8],   # aquamarine
-        [0.5, 1.0, 0.0],   # lime
-        # Arms (13-18): blues, purples
-        [0.0, 0.0, 1.0],   # blue
-        [0.0, 0.5, 1.0],   # azure
-        [0.3, 0.0, 1.0],   # indigo
-        [0.6, 0.0, 1.0],   # violet
-        [0.0, 0.3, 0.8],   # navy blue
-        [0.4, 0.4, 1.0],   # periwinkle
-        # Hands / head (19-23): magentas, cyans, accents
-        [1.0, 0.0, 1.0],   # magenta
-        [1.0, 0.0, 0.5],   # rose
-        [0.0, 1.0, 1.0],   # cyan
-        [1.0, 0.5, 1.0],   # pink
-        [0.5, 0.0, 0.5],   # purple
     ],
 }
 
@@ -337,7 +209,7 @@ def draw_flow_arrows(
             # Skip non-finite flow vectors: NaN fails the `< threshold` check
             # below (NaN comparisons are False), then int(NaN) raises and -- in
             # DDP validation -- kills rank 0 only, desyncing the other ranks
-            # into a 30-min NCCL allreduce timeout (job 970511, 2026-06-12).
+            # into a 30-min NCCL allreduce timeout.
             if not (np.isfinite(dx) and np.isfinite(dy)):
                 continue
             if abs(dx) < threshold and abs(dy) < threshold:
@@ -356,126 +228,6 @@ def draw_flow_arrows(
             )
 
     return canvas_u8
-
-
-def compute_sensitivity(
-    input_jacobian: Float[Tensor, "... C_cmd C_spatial H W"],
-):
-    # norm over spatial dimension
-    sensitivity = input_jacobian.norm(dim=-3)
-
-    minima = reduce(sensitivity, "... C_cmd H W -> ... C_cmd () ()", "min")
-    maxima = reduce(sensitivity, "... C_cmd H W -> ... C_cmd () ()", "max")
-
-    sensitivity = (sensitivity - minima) / (maxima - minima + 1e-10)
-    sensitivity = sensitivity.clip(0, 1)
-
-    return sensitivity
-
-
-def visualize_sensitivity(
-    input_sensitivity: Float[Tensor, "... C_cmd H W"],
-    color_map: Float[Tensor, "... feature rgb"],
-):
-    input_sensitivity = einsum(
-        input_sensitivity, color_map, "... feature H W, ... feature rgb -> ... rgb H W"
-    )
-
-    minima = reduce(input_sensitivity, "... H W -> ... () ()", "min")
-    maxima = reduce(input_sensitivity, "... H W -> ... () ()", "max")
-
-    input_sensitivity = (input_sensitivity - minima) / (maxima - minima + 1e-10)
-    input_sensitivity = input_sensitivity.clip(0, 1)
-
-    return input_sensitivity
-
-
-def create_video_grid(images: Float[Tensor, "B T C H W"]):
-    B, T, C, H, W = images.shape
-    grid_size = int(sqrt(B))
-
-    if grid_size**2 != B:
-        raise ValueError("B must be a perfect square.")
-
-    # Reshape to (grid_size, grid_size, T, 3, H, W)
-    images = images.view(grid_size, grid_size, T, C, H, W)
-
-    # Permute to (T, 3, grid_size, H, grid_size, W)
-    images = images.permute(2, 3, 0, 4, 1, 5)
-
-    # Reshape to (T, 3, grid_size * H, grid_size * W)
-    grid = images.reshape(T, C, grid_size * H, grid_size * W)
-
-    return grid
-
-
-def plot_3d_points(points, rgb_colors=None):
-
-    fig = go.Figure(
-        data=[
-            go.Scatter3d(
-                x=points[:, 0],
-                y=points[:, 1],
-                z=points[:, 2],
-                mode="markers",
-                marker=dict(
-                    size=2,
-                    color=(
-                        rgb_colors if rgb_colors is not None else "blue"
-                    ),  # Set color to blue
-                    # opacity=0.8,
-                    # line=dict(width=0.5, color='black')
-                ),
-            )
-        ]
-    )
-
-    fig.show()
-
-
-def plot_3d_points2(points, rgb_colors=None):
-
-    # Convert tensor to numpy if needed
-    if torch.is_tensor(points):
-        points = points.cpu().numpy()
-    if rgb_colors is not None and torch.is_tensor(rgb_colors):
-        rgb_colors = rgb_colors.cpu().numpy()
-
-    x, y, z = points[:, 0], points[:, 1], points[:, 2]
-
-    fig = go.Figure(
-        data=[
-            go.Scatter3d(
-                x=x,
-                y=y,
-                z=z,
-                mode="markers",
-                marker=dict(
-                    size=2,
-                    color=rgb_colors if rgb_colors is not None else "blue",
-                ),
-            )
-        ]
-    )
-
-    # Compute bounding box to set equal aspect
-    xyz_min = np.min(points, axis=0)
-    xyz_max = np.max(points, axis=0)
-    max_range = (xyz_max - xyz_min).max() / 2
-    center = (xyz_min + xyz_max) / 2
-
-    fig.update_layout(
-        scene=dict(
-            xaxis=dict(nticks=10, range=[center[0] - max_range, center[0] + max_range]),
-            yaxis=dict(nticks=10, range=[center[1] - max_range, center[1] + max_range]),
-            zaxis=dict(nticks=10, range=[center[2] - max_range, center[2] + max_range]),
-            aspectmode="manual",
-            aspectratio=dict(x=1, y=1, z=1),
-        ),
-        margin=dict(r=10, l=10, b=10, t=10),
-    )
-
-    fig.show()
 
 
 def visualize_jacobian(
@@ -503,9 +255,8 @@ def visualize_jacobian(
     # Use the pastel compositor (sens*color on black), NOT the legacy draw_per_channel_jacobian:
     # the legacy path's visualize_sensitivity does per-RGB min-max normalization, which collapses
     # any palette whose colors have all three RGB components non-zero (every pastel, e.g. the
-    # eef_gripper palette) into grayscale — the "jacobian all gray" bug. The pastel path preserves
-    # hue for ANY palette. (Pure-primary palettes like "panda" happened to survive the legacy path,
-    # which is why the old mimicgen viewer looked colored.)
+    # eef_gripper palette) into grayscale. The pastel path preserves hue for ANY palette
+    # (pure-primary palettes like "panda" survive both paths).
     jac_vis = draw_per_channel_jacobian_pastel(jacobian, robot_name).squeeze(0)
     flow_vis = draw_per_channel_optical_flow(jacobian).squeeze(0)
 
@@ -554,32 +305,6 @@ def visualize_jacobian(
         hwc = cv2.resize(hwc, (w_out, h_out), interpolation=cv2.INTER_AREA)
         out = np.ascontiguousarray(hwc.transpose(2, 0, 1))
     return out
-
-
-def draw_per_channel_jacobian(jacobian, robot_name):
-    """Return RGB sensitivity maps per command dimension."""
-    num_cmd = jacobian.shape[-4]
-
-    cmap = torch.tensor(
-        JACOBIAN_COLORMAP[robot_name],
-        dtype=torch.float32,
-        device=jacobian.device,
-    )
-    if cmap.shape[0] < num_cmd:
-        raise ValueError(
-            f"Colormap for robot '{robot_name}' has {cmap.shape[0]} colors, "
-            f"but jacobian has {num_cmd} command dimensions."
-        )
-    cmap = cmap[:num_cmd]
-
-    vis = []
-    for i in range(num_cmd):
-        mask = torch.zeros_like(jacobian)
-        mask[..., i, :, :, :] = jacobian[..., i, :, :, :]
-        sens = compute_sensitivity(mask)
-        vis.append(visualize_sensitivity(sens, cmap))
-
-    return torch.stack(vis, dim=-4)
 
 
 def draw_per_channel_jacobian_pastel(jacobian, robot_name):

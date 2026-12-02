@@ -56,13 +56,13 @@ class MotionPolicyGripperCfg(MotionPolicyCfg):
     # flicker the binary output. Same effect as a one-sided commit.
     gripper_integrate_snap_to_edge: bool = field(default=True, kw_only=True)
     # ── self-normalized (z-score) OPEN gate ──
-    # 'absolute': open when filtered < -open_thresh (legacy; open_thresh=0.1 is
-    #   ~0.01 sigma of the measured mimicgen intent distribution -> mid-carry drops).
+    # 'absolute' (default): open when filtered < -open_thresh. open_thresh=0.1 is
+    #   ~0.01 sigma of the measured mimicgen intent distribution, so noise can
+    #   open the gripper mid-carry.
     # 'zscore': open when (filtered - mu)/sigma < -z_k_open, with (mu, sigma)
     #   tracked online from the episode's own intent stream, initialized from a
-    #   measured per-embodiment prior (Tier-1) worth z_prior_n0 pseudo-samples.
-    #   Close stays absolute (validated). Units are dimensionless -> portable
-    #   across embodiments (mimicgen/DROID/...) without retuning.
+    #   measured per-embodiment prior worth z_prior_n0 pseudo-samples. Close
+    #   stays absolute. Units are dimensionless.
     gripper_open_gate: Literal["absolute", "zscore"] = field(
         default="absolute", kw_only=True
     )
@@ -109,20 +109,16 @@ class MotionPolicyGripperCfg(MotionPolicyCfg):
         default=(3, 4), kw_only=True
     )  # e.g. roll, pitch
     # If set, override the gripper command with this constant; else use gating.
-    # MUST default to None: the old -0.9 default silently pinned the gripper OPEN
-    # (mimicgen convention: +1 close / -1 open) at every step, making grasps
-    # impossible regardless of the IDM output (root cause of the 0% stack SR).
+    # A constant pins the gripper at every step (mimicgen convention: +1 close /
+    # -1 open) whatever the IDM outputs, so rollouts need None.
     gripper_fixed_value: float | None = field(default=None, kw_only=True)
 
 
 @dataclass
 class GripperJacobianContext:
-    view_keys: list[str] | None
     view_count: int
     exclude_view_indices: list[int]
     allowed_view_indices: list[int]
-    active_exclude_view_keys: list[str]
-    active_allowed_view_keys: list[str] | None
 
 
 @dataclass
@@ -132,8 +128,8 @@ class GripperRuntimeState:
     filtered_intent: torch.Tensor
     hold_remaining: torch.Tensor
     # Online intent statistics for the z-score open gate (per batch row):
-    # running mean / M2 (Welford) seeded with the Tier-1 prior worth z_n
-    # pseudo-samples. Updated once per gate call with the raw intent.
+    # running mean / M2 (Welford) seeded with the per-embodiment prior worth z_n
+    # pseudo-samples. Updated once per gate call with the filtered intent.
     z_n: torch.Tensor | None = None
     z_mean: torch.Tensor | None = None
     z_m2: torch.Tensor | None = None
@@ -211,12 +207,9 @@ class MotionPolicyGripper(MotionPolicy):
         action_zero_channels: tuple[int, ...] | list[int] | None = None,
         **base_kwargs: Any,
     ) -> dict:
-        # Forward every non-gripper kwarg to the base policy verbatim. Previously the
-        # base params were re-listed here, so any base kwarg NOT relisted (e.g.
-        # lang_guidance / hist_guidance / sample_steps / control_view_keys /
-        # debug_dump_task_name / debug_dump_new_run) raised TypeError — and because the
-        # configure endpoint is atomic, the WHOLE request (incl. gripper params) was
-        # dropped (M4). **base_kwargs makes the override transparent to the base API.
+        # Forward every non-gripper kwarg to the base policy verbatim, so the whole base
+        # configure API (guidance, sample_steps, control_view_keys, debug dumps, ...)
+        # also works here.
         runtime = super().configure_runtime(**base_kwargs)
         if gripper_fixed_value is not UNSET:
             self.cfg.gripper_fixed_value = (
@@ -274,9 +267,8 @@ class MotionPolicyGripper(MotionPolicy):
             self.cfg.gripper_z_prior_n0 = float(gripper_z_prior_n0)
             z_prior_changed = True
         if z_prior_changed:
-            # Re-seed the live Welford stats from the new prior. Without this the per-step
-            # update reads _gripper_runtime_state (not cfg), so a mid-session prior change
-            # via configure would silently no-op until the next reset() (M3).
+            # Re-seed the live Welford stats from the new prior: the per-step update reads
+            # _gripper_runtime_state, not cfg, so the change would otherwise wait for reset().
             self._reseed_gripper_z_stats()
         if jacobian_zero_channels is not None:
             self.cfg.jacobian_zero_channels = tuple(
@@ -711,12 +703,9 @@ class MotionPolicyGripper(MotionPolicy):
             else None
         )
         self._gripper_jacobian_context = GripperJacobianContext(
-            view_keys=view_keys,
             view_count=int(view_count),
             exclude_view_indices=exclude_view_indices,
             allowed_view_indices=allowed_view_indices,
-            active_exclude_view_keys=active_exclude_view_keys,
-            active_allowed_view_keys=active_allowed_view_keys,
         )
         self._last_gripper_jacobian_mask_info = {
             "gripper_jacobian_exclude_view_keys": exclude_keys,
@@ -906,7 +895,7 @@ class MotionPolicyGripper(MotionPolicy):
 
     def _reseed_gripper_z_stats(self) -> None:
         """Re-seed the live Welford z-stats from the current cfg prior, preserving batch
-        size. Used when configure_runtime changes the z-prior mid-session (M3)."""
+        size. Used when configure_runtime changes the z-prior mid-session."""
         rs = self._gripper_runtime_state
         if rs is None or rs.z_n is None:
             return
@@ -1010,15 +999,11 @@ class MotionPolicyGripper(MotionPolicy):
         hold_before = runtime_state.hold_remaining.clone()
         hold_after = torch.clamp(hold_before - 1, min=0)
 
-        # Online intent stats (Welford with Tier-1 prior pseudo-count): track the SAME
-        # signal the z-score tests — the FILTERED intent, not the raw intent. Previously
-        # the Welford ran on gripper_raw while the z-score numerator used gripper_filtered
-        # (EMA-smoothed), so the denominator's sigma overstated the numerator's spread and
-        # |gripper_z| was deflated (~sqrt of the EMA variance ratio) — z_k_open fired well
-        # below its nominal sigma multiple (M2). Tracking gripper_filtered makes z a true
-        # standardized score of the gate's own signal, keeping the dimensionless/portable
-        # property the docstring claims. Stats are still updated every call regardless of
-        # gate mode, so a runtime switch to 'zscore' has warm stats.
+        # Online intent stats (Welford with a prior pseudo-count) of the FILTERED intent,
+        # the signal the z-score tests, so z is a standardized score of the gate's own
+        # input; statistics of the raw intent would overstate its spread, since the EMA
+        # smooths it. Stats are updated every call regardless of gate mode, so a runtime
+        # switch to 'zscore' has warm stats.
         if runtime_state.z_n is None or runtime_state.z_n.shape[0] != B:
             seeded = self._initialize_gripper_runtime_state(
                 torch.zeros(B, dtype=torch.bool, device=device)

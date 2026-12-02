@@ -1,35 +1,21 @@
 from collections import deque
-from datetime import datetime, timezone
-import atexit
-import json
-import os
+import logging
 import queue
 import threading
 from pathlib import Path
-import re
 import warnings
 from typing import Any, Dict, Tuple, cast
 
 import numpy as np
 import torch
 from einops import rearrange
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import ListConfig
 from torch import Tensor
 
-from vera.idm.jacobian.models.base import (
+from vera.models.inverse_dynamics.jacobian.base import (
     InputObservation as JacobianInputObservation,
 )
-from vera.idm.registry import (
-    resolve_algorithm_cfg,
-    resolve_algorithm_instance,
-)
-from vera.datasets.normalization import (
-    denormalize_action,
-    denormalize_jacobian_tensor,
-)
-from vera.policy.motion_planner_registry import build_motion_planner
-from vera.utils import alltracker
-from vera.utils.transforms import resize_flow
+from vera.tracking import visualization as alltracker
 
 from .base_policy import (
     BasePolicy,
@@ -37,37 +23,27 @@ from .base_policy import (
     PolicyOutput,
     populate_queues,
 )
-from .cartesian_policy_support import (
-    AdaptiveChannelState,
-    AdaptiveControllerCfg,
-)
-from .motion_policy_loading import (
-    _apply_wan_planner_overrides,
-    _extract_normalization_metadata,
-    _is_wan_motion_planner,
-    _load_algorithm_config_from_path,
-    _resolve_planner_checkpoint_and_config,
-    _summarize_normalization_metadata,
-    _write_resolved_algorithm_config,
-    load_checkpoint,
-)
+from .cartesian_policy_support import AdaptiveChannelState
+from .diagnostics import MotionPolicyDiagnosticsMixin
+from .model_loading import MotionPolicyLoadingMixin
 from .motion_policy_adaptive import MotionPolicyAdaptiveMixin
-from .motion_policy_types import (
+from .motion_policy_types import JacobianController, MotionPolicyCfg
+from .motion_policy_visualization import MotionPolicyVisualizationMixin
+from .multiview import MotionPolicyMultiviewMixin
+
+# Re-exported for the server builders, which import them from this module.
+from .motion_policy_loading import _load_algorithm_config_from_path  # noqa: F401
+from .motion_policy_types import (  # noqa: F401
     ControllerCfg,
     DynamicsCfg,
-    JacobianController,
     ModelCheckpoint,
-    MotionPolicyCfg,
     PlannerCfg,
-    tikhonov_solve,
 )
-from .motion_policy_visualization import MotionPolicyVisualizationMixin
 
 
 UNSET = object()
 
-# Set to True only for debugging; keeps rollout logs free of context/shape dumps.
-VERBOSE_POLICY_DEBUG = False
+logger = logging.getLogger(__name__)
 
 
 def _maybe_print(enabled: bool, *args, **kwargs) -> None:
@@ -81,19 +57,24 @@ def _maybe_print(enabled: bool, *args, **kwargs) -> None:
 
 
 class MotionPolicy(
-    MotionPolicyAdaptiveMixin, MotionPolicyVisualizationMixin, BasePolicy
+    MotionPolicyLoadingMixin,
+    MotionPolicyMultiviewMixin,
+    MotionPolicyDiagnosticsMixin,
+    MotionPolicyAdaptiveMixin,
+    MotionPolicyVisualizationMixin,
+    BasePolicy,
 ):
     """
     image → flow plan → dense target → Jacobian → calibrated controller → action
     """
 
     cfg: MotionPolicyCfg
-    motion_planner: Any  # from registry (e.g. DFoTMotionPolicy)
+    motion_planner: Any  # from registry (e.g. DFoTMotionPolicyJoint)
     dynamics_model: Any  # from registry (e.g. JacobianVanilla)
     robot_name: str
 
-    # Which side of the multiview canvas an omni model's black view-padding sits on. Used to crop
-    # the pad off the dream so view separation is geometric (default "right" = omni view_pad_position).
+    # Which side of the multiview canvas a cross-embodiment model's black view-padding sits on. Used to crop
+    # the pad off the dream so view separation is geometric (default "right", the cross-embodiment planner's view_pad_position).
     _view_pad_position: str = "right"
 
     def __init__(self, cfg: MotionPolicyCfg, device: torch.device):
@@ -104,18 +85,8 @@ class MotionPolicy(
         self._dynamics_normalization_meta: dict[str, Any] = {}
 
         self.load_motion_planner()
-
-        # Non-zero FSDP ranks only participate in WAN forward collectives;
-        # they never use the dynamics model or controller results.
-        if self._is_fsdp_worker_rank():
-            self.dynamics_model = None
-            self.robot_name = "unknown"
-            self._log(
-                f"[rank {torch.distributed.get_rank()}] Skipping dynamics model (FSDP worker)"
-            )
-        else:
-            self.load_dynamics_model()
-            self._check_normalization_compatibility()
+        self.load_dynamics_model()
+        self._check_normalization_compatibility()
 
         self.controller = JacobianController(cfg.controller)
 
@@ -149,379 +120,7 @@ class MotionPolicy(
     def _log(self, *args, **kwargs) -> None:
         _maybe_print(self._verbose_enabled(), *args, **kwargs)
 
-    # ------------------------- loading -------------------------
-
-    def _load_model_from_checkpoint(
-        self,
-        ckpt_cfg: ModelCheckpoint,
-        cfg_overrides: Dict[str, Any] | None = None,
-    ):
-        """Load a model from checkpoint using the algorithm registry."""
-        run_path = f"{ckpt_cfg.entity}/{ckpt_cfg.project}/{ckpt_cfg.run_id}"
-
-        ckpt_path, cfg_dict = load_checkpoint(ckpt_cfg, self.device)
-        cfg = OmegaConf.create(cfg_dict)
-        self._log(OmegaConf.to_yaml(cfg))
-
-        algo_cfg_node = cfg.algorithm
-        if cfg_overrides:
-            flow_decoder_ckpt = cfg_overrides.pop("flow_decoder_ckpt", None)
-            for key, value in cfg_overrides.items():
-                OmegaConf.update(algo_cfg_node, key, value, merge=True)
-            if flow_decoder_ckpt is not None:
-                cfg_overrides["flow_decoder_ckpt"] = flow_decoder_ckpt
-
-        # When loading WAN, resolve flow_decoder_ckpt to a local path if provided
-        algo_name_from_cfg = algo_cfg_node.get("name", None) or getattr(
-            algo_cfg_node, "name", None
-        )
-        if (
-            algo_name_from_cfg == "wan_t2v"
-            and cfg_overrides
-            and cfg_overrides.get("flow_decoder_ckpt")
-        ):
-            flow_ckpt_cfg = cfg_overrides["flow_decoder_ckpt"]
-            flow_ckpt_path, _ = load_checkpoint(flow_ckpt_cfg, self.device)
-            OmegaConf.update(
-                cfg, "algorithm.flow_decoder.ckpt_path", str(flow_ckpt_path), merge=True
-            )
-            OmegaConf.update(cfg, "algorithm.flow_decoder.enabled", True, merge=True)
-            algo_cfg_node = cfg.algorithm
-
-        # Inference-only world models (e.g. WAN) are built via motion planner factory;
-        # trainable planners (e.g. DFOT) use the algorithm registry.
-        algo_name_str = algo_name_from_cfg or "?"
-        algo = build_motion_planner(algo_name_str, algo_cfg_node, device=self.device)
-        if algo is not None:
-            algo_name = algo_name_str
-        else:
-            algo_cfg = resolve_algorithm_cfg(algo_cfg_node)
-            algo = resolve_algorithm_instance(algo_cfg)
-            algo_name = (
-                algo_cfg.get("name", "?")
-                if isinstance(algo_cfg, dict)
-                else getattr(algo_cfg, "name", "?")
-            )
-
-        # Load to CPU to avoid OOM for large checkpoints (e.g. WAN 14B). Then load_state_dict and move to device.
-        state_dict = cast(
-            Dict[str, Any],
-            torch.load(
-                ckpt_path,
-                map_location="cpu",
-                weights_only=False,
-                mmap=True,
-            )["state_dict"],
-        )
-        adapt_state_dict = getattr(algo, "_adapt_state_dict_for_compile", None)
-        if callable(adapt_state_dict):
-            state_dict = adapt_state_dict(state_dict)
-
-        msg = cast(Any, algo).load_state_dict(
-            cast(Dict[str, Any], state_dict), strict=False
-        )
-        if not (getattr(algo, "_is_fsdp", False)):
-            algo = algo.to(self.device)
-
-        setattr(
-            algo,
-            "_loaded_normalization_metadata",
-            _extract_normalization_metadata(cfg_dict),
-        )
-
-        return algo, msg, run_path, algo_name
-
-    def load_motion_planner(self):
-        planner_cfg = self.cfg.motion_planner
-        resolved_ckpt_path, config_dict, source = (
-            _resolve_planner_checkpoint_and_config(
-                planner_cfg,
-                self.device,
-                verbose=self._verbose_enabled(),
-            )
-        )
-
-        cfg = OmegaConf.create(config_dict)
-        algo_name_from_cfg = cfg.algorithm.get("name", None) or getattr(
-            cfg.algorithm, "name", None
-        )
-        algo_cfg_node = cfg.algorithm
-        planner_name = algo_name_from_cfg or "wan_t2v"
-        is_wan = _is_wan_motion_planner(planner_name)
-
-        if is_wan:
-            _apply_wan_planner_overrides(
-                cfg,
-                planner_cfg,
-                sample_steps=planner_cfg.diffusion_sampling_timesteps,
-            )
-            algo_cfg_node = cfg.algorithm
-
-            wan_14b = planner_name == "wan_i2v" or (
-                getattr(getattr(algo_cfg_node, "model", None), "dim", 0) == 5120
-            )
-            # if wan_14b and not (
-            #     torch.distributed.is_available()
-            #     and torch.distributed.is_initialized()
-            #     and torch.distributed.get_world_size() > 1
-            # ):
-            #     raise RuntimeError(
-            #         "14B WAN (wan_i2v) does not fit on a single GPU. FSDP was not used because this process "
-            #         "is single-GPU (e.g. Jupyter notebook). Launch with torchrun to use FSDP: "
-            #         "torchrun --nproc_per_node=4 python your_script.py  (or use a script that imports and runs "
-            #         "the policy). For interactive notebook, use 1.3B (wan_t2v) or run the notebook from a "
-            #         "torchrun worker (non-standard)."
-            #     )
-
-            resolved_config_path = _write_resolved_algorithm_config(algo_cfg_node)
-            try:
-                algo = cast(Any, build_motion_planner)(
-                    planner_name,
-                    algo_cfg_node,
-                    device=self.device,
-                    config_path=str(resolved_config_path),
-                    ckpt_path=(
-                        str(resolved_ckpt_path.resolve())
-                        if resolved_ckpt_path is not None
-                        else None
-                    ),
-                )
-            finally:
-                resolved_config_path.unlink(missing_ok=True)
-
-            if algo is None:
-                raise RuntimeError(
-                    f"Failed to build WAN motion planner for algorithm '{planner_name}'."
-                )
-            algo_name = planner_name
-            msg = "WanAllTrackerPipeline.from_config"
-        else:
-            OmegaConf.update(
-                algo_cfg_node,
-                "diffusion.sampling_timesteps",
-                planner_cfg.diffusion_sampling_timesteps,
-                merge=True,
-            )
-            algo = build_motion_planner(planner_name, algo_cfg_node, device=self.device)
-            if algo is not None:
-                algo_name = planner_name
-            else:
-                algo_cfg = resolve_algorithm_cfg(algo_cfg_node)
-                algo = resolve_algorithm_instance(algo_cfg)
-                algo_name = (
-                    algo_cfg.get("name", "?")
-                    if isinstance(algo_cfg, dict)
-                    else getattr(algo_cfg, "name", "?")
-                )
-
-            if resolved_ckpt_path is not None:
-                # Load to CPU to avoid OOM. Then load_state_dict and move model to device.
-                state_dict = cast(
-                    Dict[str, Any],
-                    torch.load(
-                        resolved_ckpt_path,
-                        map_location="cpu",
-                        weights_only=False,
-                        mmap=True,
-                    )["state_dict"],
-                )
-                adapt_state_dict = getattr(algo, "_adapt_state_dict_for_compile", None)
-                if callable(adapt_state_dict):
-                    state_dict = adapt_state_dict(state_dict)
-                msg = cast(Any, algo).load_state_dict(
-                    cast(Dict[str, Any], state_dict), strict=False
-                )
-            else:
-                msg = "raw init (no checkpoint)"
-
-            if not (getattr(algo, "_is_fsdp", False)):
-                algo = algo.to(self.device)
-        self.motion_planner = algo
-        self._motion_planner_normalization_meta = _extract_normalization_metadata(
-            config_dict
-        )
-        setattr(
-            algo,
-            "_loaded_normalization_metadata",
-            self._motion_planner_normalization_meta,
-        )
-
-        if source == "wandb" and planner_cfg.ckpt is not None:
-            run_path = f"{planner_cfg.ckpt.entity}/{planner_cfg.ckpt.project}/{planner_cfg.ckpt.run_id}"
-            opt = getattr(planner_cfg.ckpt, "option", "latest")
-            self._log(
-                f"✅ Loaded motion planner from {run_path} (option={opt}, algo={algo_name}) – {msg}"
-            )
-        elif source == "local" and resolved_ckpt_path is not None:
-            self._log(
-                f"✅ Loaded motion planner from {resolved_ckpt_path} (algo={algo_name}) – {msg}"
-            )
-        else:
-            self._log(f"✅ Motion planner raw init (algo={algo_name}) – {msg}")
-
-    def load_dynamics_model(self):
-        dyn_cfg = self.cfg.dynamics_model
-        local_path = getattr(dyn_cfg, "ckpt_path", None)
-        if local_path is not None:
-            from pathlib import Path as _Path
-            ckpt_path = _Path(local_path)
-            if not ckpt_path.exists():
-                raise FileNotFoundError(f"Dynamics checkpoint not found: {ckpt_path}")
-            for _name in ("config.yaml", "config.yml", "run_config.yaml"):
-                sidecar = ckpt_path.parent / _name
-                if sidecar.exists():
-                    break
-            else:
-                raise FileNotFoundError(
-                    f"No config.yaml / run_config.yaml found next to {ckpt_path}. "
-                    "Place a run_config.yaml (wandb run.config dump) alongside the ckpt."
-                )
-            cfg_dict = _load_algorithm_config_from_path(sidecar)
-            algo_cfg = resolve_algorithm_cfg(OmegaConf.create(cfg_dict).algorithm)
-            algo = resolve_algorithm_instance(algo_cfg)
-            state_dict = cast(Dict[str, Any], torch.load(
-                ckpt_path, map_location="cpu", weights_only=False, mmap=True
-            )["state_dict"])
-            # Adapt torch.compile-prefixed keys (model.* <-> model._orig_mod.*) exactly as
-            # the wandb checkpoint path does — a no-op when algo.cfg.compile is False. Without
-            # this, a ckpt trained with compile=true silently fails to load (all keys unmatched
-            # under strict=False) and the IDM runs at random init. Assert a clean load so this
-            # can never fail silently again.
-            if hasattr(algo, "_adapt_state_dict_for_compile"):
-                state_dict = algo._adapt_state_dict_for_compile(state_dict)
-            missing, unexpected = algo.load_state_dict(state_dict, strict=False)
-            if missing or unexpected:
-                raise RuntimeError(
-                    f"local dynamics load mismatch for {ckpt_path.name}: "
-                    f"missing={len(missing)} unexpected={len(unexpected)} "
-                    f"(first missing: {list(missing)[:3]}, first unexpected: {list(unexpected)[:3]})"
-                )
-            algo = algo.to(self.device)
-            setattr(algo, "_loaded_normalization_metadata",
-                    _extract_normalization_metadata(cfg_dict))
-            self.dynamics_model = algo
-            msg = f"local:{ckpt_path.name}"
-            run_path = str(ckpt_path)
-            algo_name = getattr(algo_cfg, "name", "?") if not isinstance(algo_cfg, dict) else algo_cfg.get("name", "?")
-        else:
-            self.dynamics_model, msg, run_path, algo_name = (
-                self._load_model_from_checkpoint(dyn_cfg.ckpt)
-            )
-        self._dynamics_normalization_meta = getattr(
-            self.dynamics_model,
-            "_loaded_normalization_metadata",
-            {},
-        )
-        self.robot_name = getattr(self.dynamics_model.cfg, "robot_name", "unknown")
-        option = getattr(getattr(dyn_cfg, "ckpt", None), "option", "local")
-        self._log(
-            f"✅ Loaded dynamics model from {run_path} "
-            f"(option={option}, algo={algo_name}) – {msg}"
-        )
-
-    def _check_normalization_compatibility(self) -> None:
-        mode = getattr(self.cfg, "normalization_compatibility_mode", "warn")
-        if mode == "off":
-            return
-
-        planner_meta = self._motion_planner_normalization_meta or {}
-        dynamics_meta = self._dynamics_normalization_meta or {}
-        if not planner_meta or not dynamics_meta:
-            return
-
-        compare_keys = [
-            "oflow_scale",
-            "oflow_std",
-            "oflow_abs_scale",
-            "flow_normalization_space",
-            "flow_normalization_mode",
-            "action_normalization_mode",
-            "action_pre_scale",
-            "action_abs_scale",
-        ]
-        mismatches: list[str] = []
-        for key in compare_keys:
-            left = planner_meta.get(key)
-            right = dynamics_meta.get(key)
-            if left is None or right is None:
-                continue
-            if left != right:
-                mismatches.append(f"{key}: planner={left} dynamics={right}")
-
-        if not mismatches:
-            return
-
-        message = (
-            "Motion planner and dynamics model advertise different normalization metadata. "
-            "Runtime behavior is unchanged and still uses legacy scaled units by default, "
-            "but mixed-unit models can silently distort action magnitudes.\n"
-            f"planner: {_summarize_normalization_metadata(planner_meta)}\n"
-            f"dynamics: {_summarize_normalization_metadata(dynamics_meta)}\n"
-            f"mismatches: {', '.join(mismatches)}"
-        )
-        if mode == "error":
-            raise RuntimeError(message)
-        warnings.warn(message, stacklevel=2)
-
-    def get_dynamics_normalization_metadata(self) -> dict[str, Any]:
-        return dict(self._dynamics_normalization_meta)
-
-    def get_wire_metadata(self) -> dict[str, Any]:
-        """Handshake metadata for the deploy protocol (gripperless base policy, e.g. PushT/DROID).
-
-        Mirrors ``MotionPolicyGripper.get_wire_metadata`` minus the gripper gating. The base
-        policy emits the controller's solved action chunk as-is (no env-metric re-scaling /
-        gating), so ``actions_already_metric=False``: any embodiment-specific unit conversion
-        (e.g. the PushT runner's ``actions_vel_scale``) is the client/runner's job, not the
-        policy's. ``gripper_dim_index=-1`` (no gripper channel). Used by the adapter factory's
-        ``_build_server_config`` for the on-the-wire handshake.
-        """
-        meta = self.get_dynamics_normalization_metadata()
-        abs_scale = [float(x) for x in meta.get("action_abs_scale", []) or []]
-        return {
-            "action_mode": str(meta.get("action_mode", "velocity")),
-            "action_abs_scale": abs_scale,
-            "dim_u": len(abs_scale) or int(getattr(self.cfg, "action_dim", 0) or 2),
-            "gripper_dim_index": -1,
-            "actions_already_metric": False,
-            "context_frames": int(self.context_frames),
-            "action_chunk_horizon": int(self.cfg.action_chunk_horizon),
-            "n_action_steps": int(self.cfg.n_action_steps),
-            "current_tracker_backend": str(
-                getattr(self.cfg.motion_planner, "tracker_backend", "none")
-            ),
-        }
-
-    def denormalize_dynamics_action(self, du_model: Tensor) -> Tensor:
-        return denormalize_action(
-            du_model,
-            du_scale=float(self._dynamics_normalization_meta.get("du_scale", 1.0)),
-            action_mean=self._dynamics_normalization_meta.get("action_mean"),
-            action_std=self._dynamics_normalization_meta.get("action_std"),
-            action_min=self._dynamics_normalization_meta.get("action_min"),
-            action_max=self._dynamics_normalization_meta.get("action_max"),
-            action_abs_scale=self._dynamics_normalization_meta.get("action_abs_scale"),
-        )
-
-    def denormalize_dynamics_jacobian(self, jacobian_scaled: Tensor) -> Tensor:
-        cmd_dim = int(jacobian_scaled.shape[-4]) if jacobian_scaled.ndim >= 5 else 0
-        return denormalize_jacobian_tensor(
-            jacobian_scaled,
-            self._dynamics_normalization_meta,
-            cmd_dim=cmd_dim,
-        )
-
     # ------------------------- helpers -------------------------
-
-    @staticmethod
-    def _is_fsdp_worker_rank() -> bool:
-        """True when running as a non-zero rank in an FSDP process group."""
-        if (
-            not torch.distributed.is_available()
-            or not torch.distributed.is_initialized()
-        ):
-            return False
-        return torch.distributed.get_rank() > 0
 
     @property
     def image_size_motion_planner(self) -> Tuple[int, int]:
@@ -536,260 +135,10 @@ class MotionPolicy(
         if self.dynamics_model is None:
             return (128, 128)
         sz = self.dynamics_model.cfg.image_size
-        if isinstance(sz, (list, tuple)):
+        if isinstance(sz, (list, tuple, ListConfig)):
             return (int(sz[0]), int(sz[1]))
         return (int(sz), int(sz))
 
-    @staticmethod
-    def _resolve_view_widths(
-        total_width: int,
-        view_widths: list[int] | None = None,
-        view_count: int | None = None,
-    ) -> list[int]:
-        if view_widths is not None and len(view_widths) > 1:
-            base = np.asarray(view_widths, dtype=np.float64)
-        elif view_count is not None and view_count > 1:
-            base = np.ones(view_count, dtype=np.float64)
-        else:
-            return [int(total_width)]
-
-        base = np.maximum(base, 1.0)
-        scaled = np.ones(len(base), dtype=np.int64)
-        remaining = int(total_width) - int(scaled.sum())
-        if remaining > 0:
-            weights = base / base.sum()
-            raw_extra = weights * remaining
-            extra = np.floor(raw_extra).astype(np.int64)
-            scaled += extra
-            leftover = remaining - int(extra.sum())
-            if leftover > 0:
-                order = np.argsort(-(raw_extra - extra))
-                for idx in order[:leftover]:
-                    scaled[idx] += 1
-        scaled[-1] += int(total_width) - int(scaled.sum())
-        if np.any(scaled <= 0):
-            raise ValueError(
-                f"Invalid multiview width allocation: total_width={total_width}, scaled={scaled.tolist()}"
-            )
-        return [int(v) for v in scaled.tolist()]
-
-    @staticmethod
-    def _split_along_width(x: Tensor, widths: list[int]) -> list[Tensor]:
-        if sum(widths) != int(x.shape[-1]):
-            raise ValueError(
-                f"Width split mismatch: sum(widths)={sum(widths)} tensor_width={int(x.shape[-1])}"
-            )
-        splits = []
-        start = 0
-        for width in widths:
-            end = start + int(width)
-            splits.append(x[..., start:end])
-            start = end
-        return splits
-
-    @staticmethod
-    def _obs_view_count(obs: PolicyObservation) -> int:
-        if obs.view_widths is not None and len(obs.view_widths) > 0:
-            return len(obs.view_widths)
-        if obs.view_keys is not None and len(obs.view_keys) > 0:
-            return len(obs.view_keys)
-        return 1
-
-    def _resolve_control_view_indices(self, obs: PolicyObservation) -> list[int]:
-        num_views = self._obs_view_count(obs)
-        if self.cfg.control_view_keys is None or num_views <= 1:
-            return list(range(num_views))
-        if obs.view_keys is None or len(obs.view_keys) == 0:
-            raise ValueError(
-                "control_view_keys requires PolicyObservation.view_keys for multiview control"
-            )
-
-        resolved: list[int] = []
-        missing: list[str] = []
-        for key in self.cfg.control_view_keys:
-            if key in obs.view_keys:
-                resolved.append(obs.view_keys.index(key))
-            else:
-                missing.append(key)
-        if missing:
-            raise ValueError(
-                f"Unknown control_view_keys {missing}; available views: {obs.view_keys}"
-            )
-        if not resolved:
-            raise ValueError("control_view_keys resolved to an empty control view set")
-        return sorted(set(resolved))
-
-    @staticmethod
-    def _view_widths_for_layout(
-        total_width: int,
-        obs: PolicyObservation,
-    ) -> list[int]:
-        return MotionPolicy._resolve_view_widths(
-            total_width=total_width,
-            view_widths=obs.view_widths,
-            view_count=MotionPolicy._obs_view_count(obs),
-        )
-
-    @staticmethod
-    def _pixel_mask_for_view_indices(
-        height: int,
-        view_widths: list[int],
-        selected_view_indices: list[int],
-        *,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> Tensor:
-        width_mask = torch.zeros(sum(view_widths), device=device, dtype=dtype)
-        start = 0
-        selected = set(int(idx) for idx in selected_view_indices)
-        for view_index, view_width in enumerate(view_widths):
-            end = start + int(view_width)
-            if view_index in selected:
-                width_mask[start:end] = 1.0
-            start = end
-        return width_mask.unsqueeze(0).expand(int(height), -1).reshape(-1)
-
-    def _control_motion_mask(
-        self,
-        obs: PolicyObservation,
-        height: int,
-        view_widths: list[int],
-        *,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> Tensor:
-        pixel_mask = self._pixel_mask_for_view_indices(
-            height,
-            view_widths,
-            self._resolve_control_view_indices(obs),
-            device=device,
-            dtype=dtype,
-        )
-        return pixel_mask.repeat_interleave(2)
-
-    def _control_track_mask(
-        self,
-        obs: PolicyObservation,
-        x_coords: Tensor,
-        view_widths: list[int],
-    ) -> Tensor:
-        if len(view_widths) <= 1:
-            return torch.ones_like(x_coords, dtype=torch.float32)
-        mask = torch.zeros_like(x_coords, dtype=torch.float32)
-        start = 0
-        selected = set(self._resolve_control_view_indices(obs))
-        for view_index, view_width in enumerate(view_widths):
-            end = start + int(view_width)
-            if view_index == len(view_widths) - 1:
-                view_mask = (x_coords >= float(start)) & (x_coords <= float(end))
-            else:
-                view_mask = (x_coords >= float(start)) & (x_coords < float(end))
-            if view_index in selected:
-                mask = torch.where(view_mask, torch.ones_like(mask), mask)
-            start = end
-        return mask
-
-    def _source_view_widths_for_obs(
-        self,
-        obs: PolicyObservation,
-        total_width: int,
-    ) -> list[int]:
-        return self._resolve_view_widths(
-            total_width=total_width,
-            view_widths=obs.view_widths,
-            view_count=self._obs_view_count(obs),
-        )
-
-    def _planner_view_widths(self, obs: PolicyObservation, canvas_width: int) -> list[int]:
-        """True per-view widths handed to the planner for tracking the dream output.
-
-        When the client declares ``view_widths`` we pass them LITERALLY — their sum may be smaller
-        than the model's padded canvas (an omni model concatenates the real views then black-pads up
-        to its canvas width). The planner crops that pad before tracking, so the tracker and the
-        Jacobian separate views by the real geometry instead of stretching the widths across the pad
-        (the [288,288]-instead-of-[128,128] bug). Falls back to the resolved split when view_widths
-        is unavailable (single-view / unknown layout)."""
-        if obs.view_widths is not None and len(obs.view_widths) > 1:
-            return [int(w) for w in obs.view_widths]
-        return self._source_view_widths_for_obs(obs, canvas_width)
-
-    def _dynamics_view_widths(self, num_views: int) -> list[int]:
-        return [int(self.image_size_dynamics_model[1])] * max(int(num_views), 1)
-
-    def _concat_dynamics_size(self, num_views: int) -> Tuple[int, int]:
-        dyn_h, dyn_w = self.image_size_dynamics_model
-        return (int(dyn_h), int(dyn_w) * max(int(num_views), 1))
-
-    @staticmethod
-    def _map_x_between_view_layouts(
-        x: Tensor,
-        source_view_widths: list[int],
-        target_view_widths: list[int],
-    ) -> Tensor:
-        if len(source_view_widths) != len(target_view_widths):
-            raise ValueError(
-                "source_view_widths and target_view_widths must have the same length"
-            )
-
-        mapped = torch.zeros_like(x)
-        source_offsets = np.cumsum([0, *source_view_widths[:-1]])
-        target_offsets = np.cumsum([0, *target_view_widths[:-1]])
-        for idx, (src_off, src_w, tgt_off, tgt_w) in enumerate(
-            zip(source_offsets, source_view_widths, target_offsets, target_view_widths)
-        ):
-            upper = src_off + src_w
-            if idx == len(source_view_widths) - 1:
-                mask = (x >= float(src_off)) & (x <= float(upper))
-            else:
-                mask = (x >= float(src_off)) & (x < float(upper))
-            local_x = (x - float(src_off)).clamp(0.0, max(float(src_w) - 1.0, 0.0))
-            scale_x = float(tgt_w) / max(float(src_w), 1.0)
-            mapped_view = float(tgt_off) + local_x * scale_x
-            mapped = torch.where(mask, mapped_view, mapped)
-        return mapped
-
-    def _resize_multiview_rgb(
-        self,
-        rgb: Tensor,
-        source_view_widths: list[int],
-    ) -> Tuple[Tensor, list[int]]:
-        target_h = int(self.image_size_dynamics_model[0])
-        target_view_widths = self._dynamics_view_widths(len(source_view_widths))
-        rgb_views = self._split_along_width(rgb, source_view_widths)
-        resized_views = [
-            torch.nn.functional.interpolate(
-                view.to(self.device),
-                size=(target_h, target_view_widths[idx]),
-                mode="bilinear",
-            )
-            for idx, view in enumerate(rgb_views)
-        ]
-        return torch.cat(resized_views, dim=-1), target_view_widths
-
-    def _resize_multiview_flow(
-        self,
-        flow: Tensor,
-        source_view_widths: list[int],
-        target_view_widths: list[int],
-    ) -> Tensor:
-        target_h = int(self.image_size_dynamics_model[0])
-        flow_views = self._split_along_width(flow, source_view_widths)
-        resized_views = [
-            resize_flow(flow_view, target_h, target_view_widths[idx])
-            for idx, flow_view in enumerate(flow_views)
-        ]
-        return torch.cat(resized_views, dim=-1)
-
-    def _resolve_view_ids(
-        self, view_keys: list[str] | None, num_views: int
-    ) -> Tensor | None:
-        """Map client-side `view_keys` to training-time view embedding ids.
-
-        Default: None (model-side default of all-zeros applies, i.e. view 0).
-        Subclasses with view-embedding-aware dynamics (e.g. DROID) must
-        override this so each camera gets the embedding it was trained under.
-        """
-        return None
 
     def _compute_jacobian_from_rgb_tensor(
         self,
@@ -799,7 +148,7 @@ class MotionPolicy(
     ) -> Tuple[Tensor, Tensor, Tensor, Tuple[int, int], list[int]]:
         if self.dynamics_model is None:
             raise RuntimeError(
-                "dynamics_model is None (FSDP worker rank); compute_jacobian not available"
+                "dynamics_model is not loaded; compute_jacobian not available"
             )
 
         resized_rgb, target_view_widths = self._resize_multiview_rgb(
@@ -862,8 +211,6 @@ class MotionPolicy(
             "dfot_motion_policy_joint",
             "wan_t2v",
             "wan_i2v",
-            "wan_ar_df",
-            "wan_ar_tf",
         )
 
     def reset(self):
@@ -874,7 +221,6 @@ class MotionPolicy(
         self._vis_queue.clear()
         self._next_dream_index = 0
         self._current_dream_index = 0
-        self._worker_step_counter = 0
         self.reset_adaptive_controller_state()
         # Start a fresh dump run; do NOT clear the writer queue — in-flight items
         # already captured their (old-run) out_path and should finish flushing.
@@ -966,7 +312,7 @@ class MotionPolicy(
             self._reset_debug_dump_run_state_locked()
         # WAN CFG-style guidance scales live as plain attributes on the inner
         # WAN algo and are read every sampling pass, so we can mutate them
-        # in-place. Wan{All,AR}TrackerPipeline wraps the algo at `_model`;
+        # in-place. WanAllTrackerPipeline wraps the algo at `_model`;
         # plain WanTextToVideo (no pipeline) holds it directly.
         guidance_target = getattr(
             self.motion_planner, "_model", self.motion_planner
@@ -1012,7 +358,11 @@ class MotionPolicy(
                 self.cfg.jacobian_vis_abs_threshold
             ),
             "debug_dump_enabled": bool(self.cfg.debug_dump_enabled),
-            "debug_dump_dir": str(self.cfg.debug_dump_dir),
+            "debug_dump_dir": (
+                str(self.cfg.debug_dump_dir)
+                if self.cfg.debug_dump_dir is not None
+                else None
+            ),
             "debug_dump_model_name": getattr(
                 self.cfg,
                 "debug_dump_model_name",
@@ -1040,10 +390,6 @@ class MotionPolicy(
             "text_conditioning": self.cfg.text_conditioning,
         }
 
-    def check_alive(self) -> None:
-        """Notebook compatibility hook; local policies are always alive."""
-        return None
-
     def warmup_obs(self, obs: PolicyObservation) -> None:
         """Feed one observation into the context queue without running the planner.
 
@@ -1052,95 +398,6 @@ class MotionPolicy(
         """
         im = self._resize(obs.rgb, self.image_size_motion_planner)
         self._queues["observation.images"].append(im)
-
-    @torch.no_grad()
-    def debug_plan(self, obs: PolicyObservation) -> dict[str, Any]:
-        """Return a small summary of the next joint plan without mutating queues."""
-        im = self._resize(obs.rgb, self.image_size_motion_planner)
-        debug_queues = {
-            key: deque(value, maxlen=value.maxlen)
-            for key, value in self._queues.items()
-        }
-        debug_queues = populate_queues(debug_queues, {"observation.images": im})
-        cond = torch.stack(list(debug_queues["observation.images"]), dim=1)
-
-        plan_output = (
-            self._compute_plan_joint(obs, cond)
-            if self.is_joint
-            else self._compute_plan_flow(cond)
-        )
-        if not self.is_joint:
-            flow = cast(Tensor, plan_output)
-            return {
-                "mode": "flow",
-                "flow_shape": tuple(flow.shape),
-            }
-
-        xs, record = self._split_joint_plan_output(plan_output)
-        n_ctx = self.context_frames
-        rgb_future = xs[:, n_ctx:, :3]
-        flow_future = xs[:, n_ctx:, 3:5]
-        motion_tracks = None if record is None else record.get("motion_tracks")
-        track_source_rgb = None if record is None else record.get("track_source_rgb")
-        summary: dict[str, Any] = {
-            "mode": "joint",
-            "context_frames": int(n_ctx),
-            "xs_shape": tuple(xs.shape),
-            "rgb_future_shape": tuple(rgb_future.shape),
-            "flow_future_shape": tuple(flow_future.shape),
-            "future_pixel_frames": int(
-                getattr(self.motion_planner, "future_pixel_frames", rgb_future.shape[1])
-            ),
-            "required_pixel_frames": int(
-                getattr(self.motion_planner, "required_pixel_frames", n_ctx)
-            ),
-            "track_steps": (
-                int(motion_tracks["disp"].shape[1]) if motion_tracks is not None else 0
-            ),
-            "track_source_steps": (
-                int(track_source_rgb.shape[1])
-                if isinstance(track_source_rgb, torch.Tensor)
-                else 0
-            ),
-            "has_alltracker_vis": bool(
-                record is not None and "alltracker_vis" in record
-            ),
-            "view_keys": list(obs.view_keys) if obs.view_keys is not None else None,
-            "view_widths": (
-                list(obs.view_widths) if obs.view_widths is not None else None
-            ),
-            "control_view_keys": (
-                list(self.cfg.control_view_keys)
-                if self.cfg.control_view_keys is not None
-                else None
-            ),
-        }
-        if isinstance(record, dict):
-            if "planner_sampling_path" in record:
-                summary["planner_sampling_path"] = record["planner_sampling_path"]
-            if "text_conditioning" in record:
-                summary["text_conditioning"] = record["text_conditioning"]
-            if "text_conditioning_enabled" in record:
-                summary["text_conditioning_enabled"] = bool(
-                    record["text_conditioning_enabled"]
-                )
-        if motion_tracks is not None:
-            valid = motion_tracks["valid"].float()
-            summary["track_valid_mean"] = float(valid.mean().item())
-            summary["track_valid_fraction"] = float((valid > 0.5).float().mean().item())
-            summary["track_disp_stats"] = self._summarize_displacements(
-                motion_tracks["disp"],
-                valid,
-            )
-            if isinstance(motion_tracks.get("meta"), dict):
-                summary["track_meta"] = dict(motion_tracks["meta"])
-        if isinstance(track_source_rgb, torch.Tensor) and track_source_rgb.shape[1] > 0:
-            context_last = cond[:, -1:].detach().cpu()
-            boundary_mae = (
-                (track_source_rgb[:, :1].detach().cpu() - context_last).abs().mean()
-            )
-            summary["boundary_source_mae"] = float(boundary_mae.item())
-        return summary
 
     # ------------------------- core primitives -------------------------
 
@@ -1155,23 +412,6 @@ class MotionPolicy(
     ) -> None:
         """Optional subclass hook for debugging multiview planner metadata."""
         return None
-
-    def compute_plan(self, obs: PolicyObservation) -> Any:
-        cond = self._enqueue_observation_images(obs)
-        if self.is_joint:
-            return self._compute_plan_joint(obs, cond)
-        return self._compute_plan_flow(cond)
-
-    def _compute_plan_flow(self, cond: Tensor) -> Tensor:
-        if hasattr(self.motion_planner, "_pad_to_max_tokens"):
-            cond = self.motion_planner._pad_to_max_tokens(cond)
-        xs, _ = self.motion_planner._sample_sequence(
-            batch_size=cond.shape[0],
-            conditions=cond,
-            x_shape=(2, *self.image_size_motion_planner),
-        )
-        xs = self.motion_planner._unnormalize_x(xs)
-        return xs[:, -1] * self.cfg.motion_plan_scale
 
     def _compute_plan_joint(
         self,
@@ -1190,8 +430,7 @@ class MotionPolicy(
             # OLDEST frames -- NEVER front-pad by duplicating the first
             # frame, which tells the model that the early timesteps were
             # static and silences motion at session start (especially bad
-            # for short-context recipes like E4 with M=1 trained on a
-            # single context latent).
+            # for short-context recipes trained on a single context latent).
             vae_stride_attr = getattr(
                 getattr(self.motion_planner, "_model", None),
                 "vae_stride",
@@ -1236,7 +475,6 @@ class MotionPolicy(
 
             return xs.to(cond.device), record
 
-        # n_ctx_tokens = getattr(self.motion_planner, "n_context_tokens", n_ctx)
         warnings.warn("Using context frames from motion policy", UserWarning)
 
         H, W = self.image_size_motion_planner
@@ -1260,17 +498,7 @@ class MotionPolicy(
 
         context = torch.cat([context_rgb, context_flow], dim=2)
 
-        # max_tokens = getattr(self.motion_planner, "max_tokens", 64)
-        # horizon = min(self.cfg.action_chunk_horizon, max(1, max_tokens - n_ctx_tokens))
-
         horizon = self.cfg.action_chunk_horizon
-
-        # print(
-        #     "self.cfg.action_chunk_horizon:",
-        #     self.cfg.action_chunk_horizon,
-        #     "n_ctx_tokens:",
-        #     n_ctx_tokens,
-        # )
 
         length = n_ctx_tokens + horizon
 
@@ -1286,15 +514,16 @@ class MotionPolicy(
             [self.motion_planner._normalize_x(context), pad], dim=1
         )
 
-        if VERBOSE_POLICY_DEBUG:
-            print(
-                f"              n_ctx_tokens: {n_ctx_tokens},\n"
-                f"              horizon: {horizon},\n"
-                f"              length: {length},\n"
-                f"              context.shape: {context.shape},\n"
-                f"              full_context.shape: {full_context.shape},\n"
-                f"              pad.shape: {pad.shape},\n"
-            )
+        logger.debug(
+            "n_ctx_tokens=%s horizon=%s length=%s context.shape=%s "
+            "full_context.shape=%s pad.shape=%s",
+            n_ctx_tokens,
+            horizon,
+            length,
+            tuple(context.shape),
+            tuple(full_context.shape),
+            tuple(pad.shape),
+        )
 
         # Sliding-window path: when the desired length exceeds the model's
         # max_tokens (positional-embedding limit), generate the future in
@@ -1384,35 +613,6 @@ class MotionPolicy(
         )
         return jacobian_flat
 
-    def _resize(self, rgb: np.ndarray, size: Tuple[int, int]) -> Tensor:
-        if rgb.ndim == 3:
-            rgb = rgb[np.newaxis]
-        x = torch.from_numpy(rgb).permute(0, 3, 1, 2).to(self.device)
-        # F.interpolate(bilinear, align_corners=None) is NOT a true no-op even
-        # when target size == input size — it resamples at pixel-center
-        # coordinates and subtly smooths the input. Short-circuit that case so
-        # the server path matches the in-process path (which loads frames at
-        # model resolution and passes them through without any resize).
-        if int(x.shape[-2]) == int(size[0]) and int(x.shape[-1]) == int(size[1]):
-            return x
-        # Match TRAINING (and the server path's _resize_context_rgb:1881-1889): a
-        # multiview canvas at the right height but NARROWER than the planner width is
-        # BLACK-PADDED on the RIGHT (view_pad_position=right), NOT stretched. The omni
-        # model saw allegro's three 128px views (=384) padded to 576 with the right
-        # slot black; bilinear-stretching to 576 distorts each view ~1.5x and (after
-        # the dream's sum(view_widths) crop) scrambles the view split fed to the
-        # tracker/Jacobian -> inconsistent per-step du -> oscillatory, non-accumulating
-        # motion. Only the in-process joint path reaches here with W<target (the server
-        # path already pads via _resize_context_rgb); short-circuit above keeps the
-        # matched-size case (incl. the legacy 384-wide directional model) untouched.
-        if int(x.shape[-2]) == int(size[0]) and int(x.shape[-1]) < int(size[1]):
-            pad = torch.zeros(
-                (x.shape[0], x.shape[1], int(size[0]), int(size[1])),
-                dtype=x.dtype, device=x.device,
-            )
-            pad[..., : int(x.shape[-1])] = x
-            return pad
-        return torch.nn.functional.interpolate(x, size=size, mode="bilinear")
 
     def _enqueue_observation_images(self, obs: PolicyObservation) -> Tensor:
         """Append the latest observation once and return the full context queue.
@@ -1436,481 +636,16 @@ class MotionPolicy(
 
     @torch.no_grad()
     def predict_action(self, obs: PolicyObservation) -> PolicyOutput:
-        if self.is_joint:
-            return self._predict_action_joint(obs)
-        return self._predict_action_flow(obs)
-
-    def _predict_action_flow(self, obs: PolicyObservation) -> PolicyOutput:
-        cond = self._enqueue_observation_images(obs)
-        flow = self._compute_plan_flow(cond)
-        return self._flow_to_action(obs, flow)
+        if not self.is_joint:
+            raise RuntimeError(
+                "MotionPolicy needs a joint planner (dfot_motion_policy_joint, wan_t2v or wan_i2v)"
+            )
+        return self._predict_action_joint(obs)
 
     def get_final_action(self, du: Tensor) -> Tensor:
         """Return the action to execute and visualize. Subclasses (e.g. gripper gating) may override to transform du."""
         return du
 
-    @staticmethod
-    def _tensor_to_numpy_copy(value: Tensor | np.ndarray | None) -> np.ndarray | None:
-        if value is None:
-            return None
-        if isinstance(value, torch.Tensor):
-            return value.detach().cpu().numpy().copy()
-        return np.asarray(value).copy()
-
-    def _build_action_debug_info(
-        self,
-        du_pre_clip: Tensor | np.ndarray,
-        du_pre_gate: Tensor | np.ndarray,
-        du_final: Tensor | np.ndarray,
-    ) -> dict[str, np.ndarray]:
-        return {
-            "action_pre_clip": cast(
-                np.ndarray, self._tensor_to_numpy_copy(du_pre_clip)
-            ),
-            "action_pre_gate": cast(
-                np.ndarray, self._tensor_to_numpy_copy(du_pre_gate)
-            ),
-            "action_final": cast(np.ndarray, self._tensor_to_numpy_copy(du_final)),
-        }
-
-    def _collect_policy_debug_info(
-        self,
-        action_debug: dict[str, np.ndarray] | None,
-    ) -> dict[str, Any]:
-        info: dict[str, Any] = {}
-        if action_debug is not None:
-            info["action_debug"] = action_debug
-        return info
-
-    @staticmethod
-    def _debug_dump_label_from_value(
-        value: Any,
-        *,
-        fallback: str = "unset",
-    ) -> str:
-        if value is None:
-            return fallback
-        if isinstance(value, (list, tuple)):
-            parts = [
-                MotionPolicy._debug_dump_label_from_value(v, fallback="")
-                for v in value[:3]
-            ]
-            joined = "_".join(p for p in parts if p)
-            if len(value) > 3:
-                joined = f"{joined}_plus{len(value) - 3}"
-            return joined or fallback
-        text = str(value).strip()
-        return text or fallback
-
-    @staticmethod
-    def _debug_dump_slug(value: Any, *, fallback: str, max_len: int = 72) -> str:
-        text = MotionPolicy._debug_dump_label_from_value(value, fallback=fallback)
-        text = text.lower()
-        text = re.sub(r"[^a-z0-9]+", "_", text)
-        text = re.sub(r"_+", "_", text).strip("_")
-        if not text:
-            text = fallback
-        return text[:max_len].strip("_") or fallback
-
-    def _reset_debug_dump_run_state(self) -> None:
-        self._debug_dump_run_dir = None
-        self._debug_dump_chunk_idx = 0
-        self._debug_dump_bytes_written = 0
-        self._debug_dump_warned = False
-
-    def _reset_debug_dump_run_state_locked(self) -> None:
-        """Lock-guarded reset for callers NOT already holding _debug_dump_lock (reset()
-        and every configure_runtime path), so the run-state counters can't be zeroed
-        out from under the async writer's read-modify-write. The lock is non-reentrant —
-        only call this from an unlocked context."""
-        with self._debug_dump_lock:
-            self._reset_debug_dump_run_state()
-
-    def _debug_dump_model_label(self) -> str:
-        explicit = getattr(self.cfg, "debug_dump_model_name", None)
-        if explicit:
-            return str(explicit)
-        planner_cfg = getattr(self.cfg, "motion_planner", None)
-        algo_path = getattr(planner_cfg, "algorithm_config_path", None)
-        if algo_path:
-            return Path(str(algo_path)).stem
-        return "model_unknown"
-
-    def _debug_dump_task_label(self) -> str:
-        explicit = getattr(self.cfg, "debug_dump_task_name", None)
-        if explicit:
-            return str(explicit)
-        return self._debug_dump_label_from_value(
-            getattr(self.cfg, "text_conditioning", None),
-            fallback="task_unset",
-        )
-
-    def _write_debug_dump_run_metadata(self, run_dir: Path) -> None:
-        planner_cfg = getattr(self.cfg, "motion_planner", None)
-        payload = {
-            "created_at_utc": datetime.now(timezone.utc).isoformat(),
-            "pid": os.getpid(),
-            "model_name": self._debug_dump_model_label(),
-            "task_name": self._debug_dump_task_label(),
-            "text_conditioning": getattr(self.cfg, "text_conditioning", None),
-            "action_chunk_horizon": int(getattr(self.cfg, "action_chunk_horizon", 0) or 0),
-            "n_action_steps": int(getattr(self.cfg, "n_action_steps", 0) or 0),
-            "context_frames": getattr(self.cfg, "context_frames", None),
-            "control_view_keys": getattr(self.cfg, "control_view_keys", None),
-            "motion_plan_scale": float(getattr(self.cfg, "motion_plan_scale", 0.0) or 0.0),
-            "algorithm_config_path": (
-                None
-                if planner_cfg is None
-                else getattr(planner_cfg, "algorithm_config_path", None)
-            ),
-            "debug_dump_dir": str(getattr(self.cfg, "debug_dump_dir", "")),
-        }
-        try:
-            with (run_dir / "run_metadata.json").open("w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2, default=str)
-                f.write("\n")
-        except OSError as exc:
-            self._log(f"[debug-dump] WARN failed to write run metadata: {exc}")
-
-    def _ensure_debug_dump_run_dir(self) -> Path | None:
-        if not bool(getattr(self.cfg, "debug_dump_enabled", False)):
-            return None
-        if self._debug_dump_run_dir is not None:
-            return self._debug_dump_run_dir
-        root = Path(str(getattr(self.cfg, "debug_dump_dir", ""))).expanduser()
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        model_slug = self._debug_dump_slug(
-            self._debug_dump_model_label(),
-            fallback="model_unknown",
-        )
-        task_slug = self._debug_dump_slug(
-            self._debug_dump_task_label(),
-            fallback="task_unset",
-        )
-        run_name = f"run_{stamp}__model-{model_slug}__task-{task_slug}__pid{os.getpid()}"
-        run_dir = root / run_name
-        try:
-            run_dir.mkdir(parents=True, exist_ok=False)
-        except FileExistsError:
-            run_dir = root / f"{run_name}_{self._debug_dump_chunk_idx}"
-            run_dir.mkdir(parents=True, exist_ok=True)
-        self._debug_dump_run_dir = run_dir
-        self._debug_dump_chunk_idx = 0
-        self._debug_dump_bytes_written = 0
-        self._debug_dump_warned = False
-        self._write_debug_dump_run_metadata(run_dir)
-        return run_dir
-
-    def _debug_dump_budget_allows(self, run_dir: Path) -> bool:
-        max_chunks = int(getattr(self.cfg, "debug_dump_max_chunks", 0) or 0)
-        max_bytes = int(getattr(self.cfg, "debug_dump_max_bytes", 0) or 0)
-        min_free = int(getattr(self.cfg, "debug_dump_min_free_bytes", 0) or 0)
-        if max_chunks > 0 and self._debug_dump_chunk_idx >= max_chunks:
-            if not self._debug_dump_warned:
-                self._log(
-                    f"[debug-dump] disabled after {self._debug_dump_chunk_idx} chunks "
-                    f"(max={max_chunks})"
-                )
-                self._debug_dump_warned = True
-            return False
-        if max_bytes > 0 and self._debug_dump_bytes_written >= max_bytes:
-            if not self._debug_dump_warned:
-                self._log(
-                    f"[debug-dump] disabled after {self._debug_dump_bytes_written} bytes "
-                    f"(max={max_bytes})"
-                )
-                self._debug_dump_warned = True
-            return False
-        if min_free > 0:
-            try:
-                usage = os.statvfs(run_dir)
-                free_bytes = int(usage.f_bavail * usage.f_frsize)
-            except OSError as exc:
-                # statvfs can throw on some FUSE/overlay/network mounts. Don't let a stat
-                # FAILURE masquerade as a full disk and silently disable dumps for the whole
-                # run (min_free defaults to 2 GiB, so this branch is always active). Proceed,
-                # but warn once so the operator knows the free-space guard is inactive.
-                if not self._debug_dump_warned:
-                    self._log(
-                        f"[debug-dump] WARN statvfs({run_dir}) failed: {exc}; "
-                        f"free-space guard inactive (proceeding)"
-                    )
-                    self._debug_dump_warned = True
-                free_bytes = min_free
-            if free_bytes < min_free:
-                if not self._debug_dump_warned:
-                    self._log(
-                        f"[debug-dump] disabled; free space {free_bytes} < {min_free}"
-                    )
-                    self._debug_dump_warned = True
-                return False
-        return True
-
-    @staticmethod
-    def _dump_tensor(value: Any) -> np.ndarray | None:
-        if value is None:
-            return None
-        if isinstance(value, torch.Tensor):
-            return value.detach().cpu().numpy()
-        return np.asarray(value)
-
-    def _stack_vis_frame_values(
-        self,
-        vis_frames: list[Dict[str, Any]],
-        key: str,
-    ) -> np.ndarray | None:
-        values = []
-        for frame in vis_frames:
-            value = self._dump_tensor(frame.get(key))
-            if value is not None:
-                values.append(value)
-        if not values:
-            return None
-        try:
-            return np.stack(values, axis=1)
-        except ValueError:
-            return np.asarray(values, dtype=object)
-
-    def _dump_policy_chunk_trajectory(
-        self,
-        *,
-        kind: str,
-        obs: PolicyObservation,
-        actions_raw: Tensor | None,
-        actions_final: Tensor | np.ndarray | None,
-        action_debug: dict[str, Any] | None,
-        vis_frames: list[Dict[str, Any]],
-        context_rgb: Tensor | None,
-        info: dict[str, Any] | None = None,
-    ) -> str | None:
-        # Reserve the run dir + chunk index under the lock (shared with the async
-        # writer that updates _debug_dump_bytes_written). The budget gate must read a
-        # consistent (chunk_idx, bytes_written) snapshot, so it lives inside the lock.
-        with self._debug_dump_lock:
-            run_dir = self._ensure_debug_dump_run_dir()
-            if run_dir is None or not self._debug_dump_budget_allows(run_dir):
-                return None
-            idx = self._debug_dump_chunk_idx
-            self._debug_dump_chunk_idx += 1
-        now = datetime.now(timezone.utc)
-        stamp = now.strftime("%Y%m%dT%H%M%S_%fZ")
-        out_path = run_dir / f"{stamp}_chunk_{idx:06d}_{kind}.npz"
-
-        payload: dict[str, Any] = {
-            "created_at_utc": np.asarray(now.isoformat()),
-            "created_at_unix": np.asarray(now.timestamp(), dtype=np.float64),
-            "dump_index": np.asarray(idx, dtype=np.int64),
-            "kind": np.asarray(kind),
-            "step_index": np.asarray(
-                -1 if obs.step_index is None else int(obs.step_index),
-                dtype=np.int64,
-            ),
-            "dt": np.asarray(float(obs.dt), dtype=np.float32),
-            "action_mode": np.asarray(str(obs.action_mode)),
-            "view_keys_json": np.asarray(json.dumps(list(obs.view_keys or []))),
-            "view_widths": np.asarray(obs.view_widths or [], dtype=np.int64),
-            "metadata_json": np.asarray(json.dumps(info or {}, default=str)),
-        }
-
-        optional_values = {
-            "q_robot": obs.q_robot,
-            "q_robot_trajectory": getattr(obs, "q_robot_trajectory", None),
-            "state_trajectory": getattr(obs, "state_trajectory", None),
-            "context_rgb": context_rgb,
-            "actions_raw": actions_raw,
-            "actions_final": actions_final,
-        }
-        if action_debug is not None:
-            for key, value in action_debug.items():
-                optional_values[f"action_debug_{key}"] = value
-        for key in (
-            "rgb",
-            "target_rgb",
-            "flow",
-            "jacobian",
-            "curr_track",
-            "trgt_track",
-            "curr_visible",
-            "control_visible",
-            "target_view_widths",
-        ):
-            optional_values[key] = self._stack_vis_frame_values(vis_frames, key)
-
-        for key, value in optional_values.items():
-            arr = self._dump_tensor(value)
-            if arr is not None:
-                payload[key] = arr
-
-        # Copy-on-handoff (load-bearing for async correctness): _dump_tensor returns
-        # `.cpu().numpy()`, which for an already-CPU tensor (e.g. client-owned q_robot /
-        # state_trajectory) ALIASES the tensor's storage. The next chunk may mutate that
-        # tensor while the writer thread is still compressing this payload -> torn reads.
-        # A copy here detaches every array from live storage; it's cheap relative to the
-        # zlib compress and dominated only by the genuinely-aliased small arrays (the big
-        # GPU-sourced arrays are already fresh from `.cpu()` / `np.stack`).
-        payload = {
-            k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v)
-            for k, v in payload.items()
-        }
-
-        # Hand the fully-detached payload to the writer thread and return immediately.
-        item = (out_path, payload, now, idx, kind, obs.step_index)
-        self._ensure_debug_dump_worker()
-        q = self._debug_dump_queue
-        if q is not None:
-            try:
-                q.put_nowait(item)
-            except queue.Full:
-                # Never block inference on the writer. Drops are ~impossible in practice
-                # (a write is ~10x faster than a chunk) and only happen on a disk stall.
-                self._log(
-                    f"[debug-dump] WARN writer behind; dropping chunk {idx:06d} "
-                    f"(queue full)"
-                )
-        return str(out_path)
-
-    def _ensure_debug_dump_worker(self) -> None:
-        """Lazily start the single daemon writer thread (no cost on non-dump runs)."""
-        t = self._debug_dump_thread
-        if t is not None and t.is_alive():
-            return
-        with self._debug_dump_lock:
-            t = self._debug_dump_thread
-            if t is not None and t.is_alive():
-                return
-            if self._debug_dump_queue is None:
-                self._debug_dump_queue = queue.Queue(maxsize=8)
-            self._debug_dump_thread = threading.Thread(
-                target=self._debug_dump_worker_loop,
-                name="vera-debug-dump-writer",
-                daemon=True,
-            )
-            self._debug_dump_thread.start()
-            if not self._debug_dump_atexit_registered:
-                atexit.register(self.flush)
-                self._debug_dump_atexit_registered = True
-
-    def _debug_dump_worker_loop(self) -> None:
-        q = self._debug_dump_queue
-        if q is None:
-            return
-        while True:
-            item = q.get()
-            try:
-                if item is None:  # shutdown sentinel
-                    return
-                self._debug_dump_write_one(*item)
-            except Exception as exc:  # noqa: BLE001 — one bad chunk must not kill the thread
-                self._log(f"[debug-dump] WARN writer error: {exc}")
-            finally:
-                q.task_done()
-
-    def _debug_dump_write_one(
-        self, out_path: Path, payload: dict[str, Any], now, idx: int, kind: str,
-        step_index: int | None,
-    ) -> None:
-        # Atomic write: compress to a temp file, then os.replace into place so a reader
-        # never sees a partial .npz (and a crash leaves an orphan .tmp, not a torn .npz).
-        tmp_path = Path(str(out_path) + ".tmp")
-        try:
-            with open(tmp_path, "wb") as fh:
-                np.savez_compressed(fh, **payload)
-            os.replace(tmp_path, out_path)
-            written = int(out_path.stat().st_size)
-        except OSError as exc:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            with self._debug_dump_lock:
-                if not self._debug_dump_warned:
-                    self._log(f"[debug-dump] WARN failed to save {out_path}: {exc}")
-                    self._debug_dump_warned = True
-            return
-        with self._debug_dump_lock:
-            # Only charge bytes to the run that produced this chunk. reset()/configure can
-            # start a NEW run while old-run items are still draining (we intentionally don't
-            # clear the queue); charging their bytes to the new run's counter would corrupt
-            # its max_bytes budget (cross-run contamination). out_path.parent is the run dir.
-            if (
-                self._debug_dump_run_dir is not None
-                and out_path.parent == self._debug_dump_run_dir
-            ):
-                self._debug_dump_bytes_written += written
-        manifest = {
-            "path": str(out_path),
-            "bytes": written,
-            "created_at_utc": now.isoformat(),
-            "dump_index": idx,
-            "kind": kind,
-            "step_index": step_index,
-            "keys": sorted(payload.keys()),
-        }
-        try:
-            with (out_path.parent / "manifest.jsonl").open("a", encoding="utf-8") as f:
-                f.write(json.dumps(manifest) + "\n")
-        except OSError as exc:
-            self._log(f"[debug-dump] WARN manifest append failed: {exc}")
-        self._log(f"[debug-dump] wrote {out_path} ({written / 1024**2:.1f} MiB)")
-
-    def flush(self) -> None:
-        """Drain any queued chunk dumps and stop the writer (called on shutdown).
-
-        Idempotent and safe to call when dumping was never used. The websocket
-        transport's SIGTERM/SIGINT/atexit handler forwards here via the adapter.
-        """
-        q = self._debug_dump_queue
-        t = self._debug_dump_thread
-        if q is None or t is None or not t.is_alive():
-            return
-        try:
-            q.put(None, timeout=5)
-            t.join(timeout=60)
-        except Exception as exc:  # noqa: BLE001
-            self._log(f"[debug-dump] WARN flush failed: {exc}")
-
-    def _jacobian_abs_stats_for_vis_frames(
-        self,
-        vis_frames: list[Dict[str, Any]] | None,
-    ) -> dict[str, float] | None:
-        if not vis_frames:
-            return None
-        max_samples = 1_000_000
-        per_frame_samples = max(1, int(np.ceil(max_samples / len(vis_frames))))
-        samples: list[Tensor] = []
-        total_values = 0
-        for frame in vis_frames:
-            jacobian = frame.get("jacobian")
-            if not isinstance(jacobian, torch.Tensor):
-                continue
-            values = jacobian.detach().float().abs().reshape(-1)
-            total_values += int(values.numel())
-            if values.numel() > per_frame_samples:
-                step = max(1, int(np.ceil(values.numel() / per_frame_samples)))
-                values = values[::step][:per_frame_samples]
-            values = values[torch.isfinite(values)]
-            if values.numel() > 0:
-                samples.append(values.cpu())
-        if not samples:
-            return None
-        vals = torch.cat(samples)
-        quantiles = torch.tensor(
-            [0.0, 0.5, 0.9, 0.95, 0.99, 0.999, 1.0],
-            dtype=vals.dtype,
-        )
-        qs = torch.quantile(vals, quantiles)
-        return {
-            "min": float(qs[0].item()),
-            "p50": float(qs[1].item()),
-            "p90": float(qs[2].item()),
-            "p95": float(qs[3].item()),
-            "p99": float(qs[4].item()),
-            "p999": float(qs[5].item()),
-            "max": float(qs[6].item()),
-            "mean": float(vals.mean().item()),
-            "sample_count": float(vals.numel()),
-            "total_count": float(total_values),
-        }
 
     def _split_joint_plan_output(
         self,
@@ -1920,44 +655,6 @@ class MotionPolicy(
             return plan_output
         return plan_output, None
 
-    def _resize_context_rgb(self, context_rgb: np.ndarray) -> Tensor:
-        """Convert client-owned RGB context to planner-sized [B, T, C, H, W]."""
-        rgb = np.asarray(context_rgb)
-        if rgb.ndim == 4:
-            rgb = rgb[np.newaxis]
-        if rgb.ndim != 5 or rgb.shape[-1] != 3:
-            raise ValueError(
-                "context_rgb must have shape [T,H,W,3] or [B,T,H,W,3], "
-                f"got {tuple(rgb.shape)}"
-            )
-        if rgb.dtype == np.uint8:
-            rgb = rgb.astype(np.float32) / 255.0
-        elif not np.issubdtype(rgb.dtype, np.floating) or rgb.dtype != np.float32:
-            rgb = rgb.astype(np.float32)
-
-        x = torch.from_numpy(rgb).permute(0, 1, 4, 2, 3).to(self.device)
-        B, T, C, H, W = x.shape
-        if int(H) == int(self.image_size_motion_planner[0]) and int(W) == int(
-            self.image_size_motion_planner[1]
-        ):
-            return x
-        x_flat = rearrange(x, "b t c h w -> (b t) c h w")
-        target_h, target_w = int(self.image_size_motion_planner[0]), int(self.image_size_motion_planner[1])
-        _, _, H_, W_ = x_flat.shape
-        if int(H_) == target_h and int(W_) < target_w:
-            # Match TRAINING: a multiview canvas narrower than the planner width is BLACK-PADDED on
-            # the RIGHT (view_pad_position=right), NOT stretched — e.g. the omni model sees mimicgen's
-            # 2-view 256-wide context padded to 576, with the 3rd view slot black. Stretching would
-            # horizontally distort the image away from the training distribution.
-            pad = torch.zeros((x_flat.shape[0], x_flat.shape[1], target_h, target_w),
-                              dtype=x_flat.dtype, device=x_flat.device)
-            pad[..., :W_] = x_flat
-            x_flat = pad
-        else:
-            x_flat = torch.nn.functional.interpolate(
-                x_flat, size=self.image_size_motion_planner, mode="bilinear",
-            )
-        return rearrange(x_flat, "(b t) c h w -> b t c h w", b=B, t=T)
 
     def _append_context_rgb_to_queue(self, context_rgb: np.ndarray) -> Tensor:
         """Append uploaded frames to the legacy image queue and return the queue."""
@@ -2033,12 +730,12 @@ class MotionPolicy(
         else:
             n_exec = min(int(flow_future.shape[1]), max_exec)
 
-        if VERBOSE_POLICY_DEBUG:
-            print(
-                f"n_exec: {n_exec} "
-                f"rgb_future.shape: {rgb_future.shape} "
-                f"flow_future.shape: {flow_future.shape}"
-            )
+        logger.debug(
+            "n_exec=%s rgb_future.shape=%s flow_future.shape=%s",
+            n_exec,
+            tuple(rgb_future.shape),
+            tuple(flow_future.shape),
+        )
 
         if n_exec <= 0:
             action_dim = int(
@@ -2146,88 +843,6 @@ class MotionPolicy(
         }
         return actions, vis_frames, info
 
-    @staticmethod
-    def _cpu_float_numpy(value: Tensor | np.ndarray | None) -> np.ndarray | None:
-        if value is None:
-            return None
-        if isinstance(value, torch.Tensor):
-            return value.detach().cpu().float().numpy()
-        return np.asarray(value, dtype=np.float32)
-
-    @staticmethod
-    def _adjacent_frame_mad_summary(value: Tensor | np.ndarray | None) -> dict[str, Any] | None:
-        arr = MotionPolicy._cpu_float_numpy(value)
-        if arr is None:
-            return None
-        if arr.ndim == 5:
-            arr = arr[0]
-        if arr.ndim != 4:
-            return None
-        if arr.shape[1] >= 3 and arr.shape[-1] != 3:
-            arr = np.transpose(arr[:, :3], (0, 2, 3, 1))
-        elif arr.shape[-1] >= 3:
-            arr = arr[..., :3]
-        else:
-            return None
-        if arr.shape[0] < 2:
-            return {
-                "n_frames": int(arr.shape[0]),
-                "n_pairs": 0,
-                "values_u8": [],
-            }
-        diffs = np.mean(
-            np.abs(arr[1:].astype(np.float32) - arr[:-1].astype(np.float32)),
-            axis=(1, 2, 3),
-        )
-        finite = diffs[np.isfinite(diffs)]
-        if finite.size == 0:
-            return None
-        scale = 255.0 if float(np.nanmax(np.abs(arr))) <= 2.0 else 1.0
-        values = finite * scale
-        return {
-            "n_frames": int(arr.shape[0]),
-            "n_pairs": int(values.size),
-            "min_u8": float(np.min(values)),
-            "p25_u8": float(np.percentile(values, 25)),
-            "median_u8": float(np.median(values)),
-            "p75_u8": float(np.percentile(values, 75)),
-            "max_u8": float(np.max(values)),
-            "lt1_u8": int(np.sum(values < 1.0)),
-            "lt3_u8": int(np.sum(values < 3.0)),
-            "values_u8": [float(x) for x in values.tolist()],
-        }
-
-    def _build_dream_rollout_payload(
-        self,
-        *,
-        dream_index: int,
-        context_rgb: Tensor | np.ndarray,
-        future_rgb: Tensor | np.ndarray,
-        exec_horizon: int,
-        planner_context_len: int,
-        planner_sampling_path: Any = None,
-        text_conditioning: Any = None,
-        text_conditioning_enabled: Any = None,
-    ) -> dict[str, Any]:
-        """Small server-local payload for the dashboard's per-dream rollout strip."""
-        context_np = self._cpu_float_numpy(context_rgb)
-        future_np = self._cpu_float_numpy(future_rgb)
-        future_len = int(future_np.shape[1]) if future_np is not None and future_np.ndim >= 5 else 0
-        exec_len = max(0, min(int(exec_horizon), future_len))
-        return {
-            "dream_index": int(dream_index),
-            "context_rgb": context_np,
-            "future_rgb": future_np,
-            "exec_horizon": exec_len,
-            "planner_context_len": int(planner_context_len),
-            "action_chunk_horizon": int(self.cfg.action_chunk_horizon),
-            "n_action_steps": int(self.cfg.n_action_steps),
-            "planner_sampling_path": planner_sampling_path,
-            "text_conditioning": text_conditioning,
-            "text_conditioning_enabled": text_conditioning_enabled,
-            "context_adj_mad": self._adjacent_frame_mad_summary(context_np),
-            "future_adj_mad": self._adjacent_frame_mad_summary(future_np),
-        }
 
     def _finalize_action_chunk(
         self,
@@ -2248,6 +863,7 @@ class MotionPolicy(
         policy_debug = self._collect_policy_debug_info(action_debug)
         self._build_action_feedback_payload(obs, action_debug)
         return du_final, policy_debug
+
 
     @torch.no_grad()
     def predict_action_chunk(
@@ -2398,23 +1014,6 @@ class MotionPolicy(
 
     def _predict_action_joint(self, obs: PolicyObservation) -> PolicyOutput:
         cond = self._enqueue_observation_images(obs)
-        # Worker ranks only participate in FSDP collectives (compute_plan);
-        # they don't need the dynamics model, Jacobian, or action output.
-        # They must call compute_plan at the same cadence as rank 0 (every
-        # n_action_steps calls) to keep FSDP collectives in sync.
-        if self.dynamics_model is None:
-            if not hasattr(self, "_worker_step_counter"):
-                self._worker_step_counter = 0
-            if self._worker_step_counter == 0:
-                self._compute_plan_joint(obs, cond)
-            self._worker_step_counter = (self._worker_step_counter + 1) % max(
-                self.cfg.n_action_steps, 1
-            )
-            return PolicyOutput(
-                action=np.zeros((1, 7)),
-                info={"action_chunk_remaining": 0},
-            )
-
         chunk_story_context_rgb = None
         chunk_story_dream_vis = None
         chunk_story_exec_horizon = None
@@ -2480,14 +1079,14 @@ class MotionPolicy(
                     self.cfg.n_action_steps,
                 )
 
-            if VERBOSE_POLICY_DEBUG:
-                print(
-                    f"n_exec: {n_exec} "
-                    f"rgb_future.shape: {rgb_future.shape} "
-                    f"flow_future.shape: {flow_future.shape}"
-                )
+            logger.debug(
+                "n_exec=%s rgb_future.shape=%s flow_future.shape=%s",
+                n_exec,
+                tuple(rgb_future.shape),
+                tuple(flow_future.shape),
+            )
 
-            # Omni planners pad the context canvas (e.g. 576) wider than the real views;
+            # Cross-embodiment planners pad the context canvas (e.g. 576) wider than the real views;
             # the generated dream (rgb_future) is cropped back to the valid view width.
             # Crop the context to match before concatenating (no-op when widths already match).
             _valid_w = int(rgb_future.shape[-1])
@@ -3073,134 +1672,3 @@ class MotionPolicy(
                 }
             )
         return torch.stack(actions, dim=1), vis_frames
-
-    def _flow_to_action(self, obs: PolicyObservation, flow: Tensor) -> PolicyOutput:
-        source_view_widths = self._source_view_widths_for_obs(obs, int(flow.shape[-1]))
-        policy_outputs = self._post_process_flow(flow, source_view_widths)
-        policy_outputs["context_rgb"] = torch.stack(
-            list(self._queues["observation.images"]), dim=1
-        )
-        motion_plan = policy_outputs["motion_plan"].reshape(flow.shape[0], -1)
-        J = self.compute_jacobian(obs)
-        flow_mag = policy_outputs["motion_plan"].norm(dim=-1)
-        flow_stats = {
-            "flow_mag_min": flow_mag.min(dim=1).values.detach().cpu().numpy(),
-            "flow_mag_max": flow_mag.max(dim=1).values.detach().cpu().numpy(),
-            "flow_mag_mean": flow_mag.mean(dim=1).detach().cpu().numpy(),
-        }
-        weights = (
-            (flow_mag > self.cfg.controller.weight_flow_thresh).float()
-            if self.cfg.controller.weight_flow_thresh > 0
-            else None
-        )
-        control_mask = self._control_motion_mask(
-            obs,
-            self.image_size_dynamics_model[0],
-            self._dynamics_view_widths(len(source_view_widths)),
-            device=motion_plan.device,
-            dtype=motion_plan.dtype,
-        )
-        control_mask = control_mask.unsqueeze(0).expand(motion_plan.shape[0], -1)
-        weights = control_mask if weights is None else weights
-        if weights is not None and weights.shape[1] != J.shape[1]:
-            factor = J.shape[1] // weights.shape[1]
-            if factor > 0 and weights.shape[1] * factor == J.shape[1]:
-                weights = weights.repeat_interleave(factor, dim=1)
-            else:
-                raise ValueError(
-                    f"weights/J mismatch: weights={weights.shape} J={J.shape}"
-                )
-        if weights is not None:
-            weights = weights * control_mask
-        runtime_controller = self._runtime_controller_params()
-        du, ctrl_metrics = self.controller.solve(
-            J,
-            motion_plan,
-            weights,
-            lam_override=float(runtime_controller["lam_runtime"]),
-        )
-        du_pre_clip = self._apply_runtime_action_scaling(du, runtime_controller)
-        du = du_pre_clip.clamp(
-            -self.cfg.controller.clip_du, self.cfg.controller.clip_du
-        )
-        du_final = self.get_final_action(du)
-        action_debug = self._build_action_debug_info(du_pre_clip, du, du_final)
-        policy_debug = self._collect_policy_debug_info(action_debug)
-        self._build_action_feedback_payload(obs, action_debug)
-        policy_vis = None
-        if obs.rgb_vis is not None:
-            policy_outputs["jacobian"] = J
-            policy_vis = self._make_policy_vis(
-                obs,
-                policy_outputs,
-                action_debug=cast(
-                    dict[str, Any] | None, policy_debug.get("action_debug")
-                ),
-                gripper_debug=cast(
-                    dict[str, Any] | None, policy_debug.get("gripper_debug")
-                ),
-            )
-        info = {
-            "controller_metrics": ctrl_metrics,
-            "motion_plan": motion_plan,
-            "flow_stats": flow_stats,
-            "control_view_keys": self.cfg.control_view_keys,
-            "policy_vis": policy_vis,
-        }
-        # When --save-artifacts is on, expose raw tensors for paper-figure
-        # replay. Each is detached + cpu'd for safe pickling.
-        if getattr(self.cfg, "save_artifacts", False):
-            info["raw_artifacts"] = {
-                "jacobian": J.detach().cpu().numpy(),
-                "motion_plan_flow": motion_plan.detach().cpu().numpy(),
-                "flow_pred": flow.detach().cpu().numpy(),
-                "context_rgb": policy_outputs["context_rgb"].detach().cpu().numpy(),
-                "du_pre_clip": du_pre_clip.detach().cpu().numpy(),
-                "du_final": du_final.detach().cpu().numpy(),
-            }
-            # Pull whatever motion-track / dream entries the planner produced.
-            # _post_process_flow puts curr_track/trgt_track; joint path uses
-            # tracks_curr/tracks_target/dream_rgb. Save all that exist.
-            for k in (
-                "curr_track", "trgt_track",
-                "tracks_curr", "tracks_target",
-                "motion_tracks", "control_track", "control_visible",
-                "dream_rgb", "dream_frames", "rgb",
-            ):
-                if k in policy_outputs:
-                    v = policy_outputs[k]
-                    if isinstance(v, torch.Tensor):
-                        v = v.detach().cpu().numpy()
-                    info["raw_artifacts"][k] = v
-        info.update(policy_debug)
-        adaptive_debug = self._adaptive_debug_info()
-        if adaptive_debug is not None:
-            info["adaptive_controller"] = adaptive_debug
-        return PolicyOutput(
-            action=du_final.cpu().numpy(),
-            info=info,
-        )
-
-    # ------------------------- flow utils -------------------------
-
-    def _post_process_flow(
-        self,
-        flow: Tensor,
-        source_view_widths: list[int] | None = None,
-    ) -> Dict[str, Tensor]:
-        if source_view_widths is None:
-            source_view_widths = [int(flow.shape[-1])]
-        target_view_widths = self._dynamics_view_widths(len(source_view_widths))
-        res = self._concat_dynamics_size(len(source_view_widths))
-        flow_rs = self._resize_multiview_flow(
-            flow, source_view_widths, target_view_widths
-        )
-        flow_flat = rearrange(flow_rs, "b c h w -> b (h w) c")
-        curr = alltracker.gridcloud2d(
-            flow.shape[0], res[0], res[1], norm=False, device=flow.device
-        )
-        return {
-            "motion_plan": flow_flat,
-            "curr_track": curr,
-            "trgt_track": curr + flow_flat,
-        }

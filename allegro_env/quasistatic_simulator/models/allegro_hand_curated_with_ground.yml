@@ -1,0 +1,30 @@
+directives:
+
+- add_model:
+    name: allegro_hand_right
+    file: package://quasistatic_simulator/allegro_hand_description_right_curated_lowres_bigfinger.sdf
+
+- add_model:
+    name: ground
+    file: package://quasistatic_simulator/ground_box_textured.sdf
+
+- add_frame:
+    name: world_hand_offset
+    X_PF:
+        base_frame: world
+        translation: [0, 0, 0]
+        rotation: !Rpy {deg: [0., -90.0, 180.0]}
+
+- add_frame:
+    name: ground_world_offset
+    X_PF:
+        base_frame: world
+        translation: [ 0, 0, -1.0]
+
+- add_weld:
+    parent: world_hand_offset
+    child: allegro_hand_right::hand_root
+
+- add_weld:
+    parent: ground_world_offset
+    child: ground::ground

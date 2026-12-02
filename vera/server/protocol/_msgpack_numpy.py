@@ -1,8 +1,10 @@
 """Vendored msgpack codec with numpy support (no openpi_client dependency).
 
 Wire-compatible with DreamZero / openpi_client's ``msgpack_numpy``: ndarrays and numpy
-scalars are encoded as tagged maps so dicts-of-arrays pack/unpack directly. BSD-style,
-~self-contained. See SERVER_PROTOCOL_SPEC.md §2.
+scalars are encoded as tagged maps (``__ndarray__`` and ``__npgeneric__``) so dicts-of-arrays
+pack/unpack directly. Scalars tagged ``__npscalar__``, as the previous release wrote them, are
+still decoded. Adapted from openpi-client (Apache-2.0; see NOTICE); it needs only msgpack and
+numpy.
 """
 from __future__ import annotations
 
@@ -21,7 +23,7 @@ def _encode(obj):
             b"shape": list(obj.shape),
         }
     if isinstance(obj, np.generic):
-        return {b"__npscalar__": True, b"data": obj.item(), b"dtype": obj.dtype.str}
+        return {b"__npgeneric__": True, b"data": obj.item(), b"dtype": obj.dtype.str}
     return obj
 
 
@@ -30,7 +32,7 @@ def _decode(obj):
         return np.frombuffer(obj[b"data"], dtype=np.dtype(obj[b"dtype"])).reshape(
             tuple(obj[b"shape"])
         ).copy()  # copy: frombuffer is read-only over the (transient) bytes
-    if b"__npscalar__" in obj:
+    if b"__npgeneric__" in obj or b"__npscalar__" in obj:
         return np.dtype(obj[b"dtype"]).type(obj[b"data"])
     return obj
 

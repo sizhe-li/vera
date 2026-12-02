@@ -1,13 +1,13 @@
-"""Example client for start_server_droid.py (MotionPolicyGripper / FR3 + DROID).
+"""Example client for start_server_droid.py (MotionPolicyDroidNative / FR3 + DROID).
 
 Usage:
     python -m vera.server.example_client
-    python -m vera.server.example_client --host <gpu-node> --port 8765
+    python -m vera.server.example_client --host <gpu-node> --port 8800
 
 Cross-network:
     # SSH tunnel (simplest):
-    #     ssh -N -L 8765:<gpu-node>:8765 user@login-node
-    #     python -m vera.server.example_client --host localhost --port 8765
+    #     ssh -N -L 8800:<gpu-node>:8800 user@login-node
+    #     python -m vera.server.example_client --host localhost --port 8800
 
 Streams three synchronized DROID camera clips frame-by-frame as observations.
 By default it uses the demo clips hosted with the checkpoints
@@ -30,13 +30,13 @@ from pathlib import Path
 import numpy as np
 import websockets.sync.client
 
-from vera.server.server_utils import Packer, unpackb
+from vera.server.protocol._msgpack_numpy import Packer, unpackb
 
 # DROID views and image size. Per-view size should match the WAN algo config
 # (height, width/num_views). Adjust if your server uses a different resolution.
 DROID_VIEW_KEYS = ["varied_1", "varied_2", "hand"]
 # Per-view size must match the WAN algo config (height, width/num_views).
-# droid_8C_6T_fullsteps uses height=128, width=576 → 192 per view for 3 views.
+# wan-droid-14b uses height=128, width=576 → 192 per view for 3 views.
 PER_VIEW_H = 128
 PER_VIEW_W = 192
 NUM_VIEWS = len(DROID_VIEW_KEYS)
@@ -138,10 +138,10 @@ def build_stitched_video(video_files: dict) -> np.ndarray:
     return stitched
 
 
-def main():
-    parser = argparse.ArgumentParser(description="DROID MotionPolicyGripper client example")
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="DROID MotionPolicyDroidNative client example")
     parser.add_argument("--host", default="localhost")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--port", type=int, default=8800, help="the server's port (docs/DROID_SERVING.md uses 8800)")
     parser.add_argument(
         "--steps",
         type=int,
@@ -176,7 +176,11 @@ def main():
         default=DEFAULT_VIDEOS_DIR,
         help="Directory holding the three per-view clips (default: the hosted demo clips).",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
 
     print(f"Loading videos from {args.videos_dir}...")
     video_files = resolve_video_files(args.videos_dir)

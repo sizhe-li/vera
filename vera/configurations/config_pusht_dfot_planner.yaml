@@ -1,0 +1,47 @@
+# PushT flow planner: DFoT (dfot_motion_policy_joint) with the large 3-level U-Net3D.
+# The network, diffusion and optimizer settings follow the run_config.yaml published with
+# the pusht-dfot checkpoint. That run config names a PushT dataset and the replay buffer,
+# read through a different dataset loader; which episodes the run trained on is not
+# recorded. This recipe reads the released pusht_packed episodes through vera's packed
+# loader, so it is not a verified reproduction of the released checkpoint.
+defaults:
+  - config
+  - override /experiment: motion_policy_learning
+  - override /dataset: pusht_packed
+  - override /algorithm: dfot_motion_policy_joint
+  - _self_
+
+name: pusht_dfot_planner
+
+dataset:
+  resolution: 128
+  camera:
+    image_size: ["${dataset.resolution}", "${dataset.resolution}"]
+  context_frames: 2
+  window_length: 5
+
+algorithm:
+  supervision: flow
+  backbone:  # same as the @u_net3d/L shortcut
+    name: u_net3d
+    network_size: 32
+    num_res_blocks: 2
+    resnet_block_groups: 4
+    dim_mults: [1, 2, 4]
+    attn_resolutions: [8, 16, 32]
+    attn_dim_head: 32
+    attn_heads: 4
+    use_linear_attn: True
+    use_init_temporal_attn: True
+    init_kernel_size: 7
+    dropout: 0.0
+  diffusion:
+    sampling_timesteps: 50
+
+experiment:
+  training:
+    lr: 4e-4
+    batch_size: 4
+    max_epochs: 32
+    data:
+      num_workers: 8

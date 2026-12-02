@@ -5,6 +5,7 @@ from typing import Any, Literal
 
 import numpy as np
 import torch
+import tqdm
 from vera.policy.base_policy import BasePolicy
 
 # Optional deps (guarded)
@@ -56,6 +57,24 @@ class BaseRunner(ABC):
     @abstractmethod
     def run(self, policy: BasePolicy, options=None, run_tag: str | None = None):
         raise NotImplementedError()
+
+    @staticmethod
+    def _sanitize_run_tag(tag: str) -> str:
+        """Sanitize run tag for use in filenames."""
+        safe = []
+        for ch in tag.strip():
+            if ch.isalnum() or ch in ("-", "_", "."):
+                safe.append(ch)
+            else:
+                safe.append("_")
+        return "".join(safe).strip("._-") or "run"
+
+    def _step_debug_enabled(self) -> bool:
+        return bool(getattr(self.cfg, "log_step_debug", False))
+
+    def _step_debug_write(self, message: str) -> None:
+        if self._step_debug_enabled():
+            tqdm.tqdm.write(message)
 
     def setup_rerun(self):
         if not self.cfg.rerun or rr is None:

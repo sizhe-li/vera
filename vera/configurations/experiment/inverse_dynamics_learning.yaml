@@ -1,0 +1,44 @@
+defaults:
+  - base_pytorch_exp
+
+tasks: [training]
+
+ema:
+  enable: False
+
+training:
+  lr: 3e-4
+  precision: 16-mixed
+  batch_size: 32
+  max_steps: -1
+  max_epochs: 50
+  data:
+    num_workers: 12
+    shuffle: True
+  checkpointing:
+    every_n_train_steps: 5000
+    every_n_epochs: null
+  optim:
+    gradient_clip_val: 1.0
+  override_optim_state: False
+  override_strict_load: False
+
+validation:
+  batch_size: 16
+  val_every_n_step: 1000
+  val_every_n_epoch: null
+  num_sanity_val_steps: 1
+  limit_batch: 4
+  data:
+    num_workers: 2
+    shuffle: False
+
+test:
+  batch_size: 16
+  limit_batch: 1.0
+  data:
+    num_workers: 2
+    shuffle: False
+
+reload_dataloaders_every_n_epochs: 0
+find_unused_parameters: False

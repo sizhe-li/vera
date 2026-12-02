@@ -17,7 +17,7 @@ use the upstream class directly:
    order that corrupts the block's geometric pose for nonzero angles; VERA's
    zarr-seeded evaluation resets (``reset_to_state``) rely on the corrected order.
 5. ``success_threshold`` is a constructor parameter, default 0.82 — the value
-   VERA's internal training/evaluation env used. NOTE: upstream's default is
+   the training and evaluation runs of the released checkpoints used. NOTE: upstream's default is
    0.95. The env reward is ``clip(coverage / success_threshold, 0, 1)`` and
    episode success is ``coverage > success_threshold``, so this value changes
    both the reward normalization and the env's own success criterion. Pass 0.95

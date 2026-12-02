@@ -7,7 +7,6 @@ state_q_min:
 state_q_max:
 - 496.14617919921875
 - 510.9578857421875
-load_motion_tracks: false
 action_normalization_mode: symmetric_percentile
 action_percentile: 90.0
 action_abs_scale:

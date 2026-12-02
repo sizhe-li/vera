@@ -1,4 +1,4 @@
-# okto/core/geometry/flow_ops.py
+"""Optical-flow resizing."""
 from __future__ import annotations
 
 import torch

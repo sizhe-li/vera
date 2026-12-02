@@ -2,3 +2,21 @@ defaults:
   - base_algo # inherits from configurations/algorithm/base_algo.yaml
 
 lr: ${experiment.training.lr}
+
+# torch.profiler windows (vera/training/profiling.py); the values are the ProfilingCfg defaults.
+profiling:
+  enable: False
+  step_unit: optimizer # optimizer counts optimizer steps, batch counts training batches
+  start_after_k_steps: null # first window step; if null, every_k_steps, then wait + skip_first, then 0
+  every_k_steps: null # set to reopen a window every k steps
+  max_windows: 1 # number of windows to record; set <= 0 to disable profiling
+  warmup: 10 # warmup steps before trace collection
+  active: 4 # traced steps per window
+  wait: null
+  skip_first: 0
+  with_stack: True
+  record_shapes: False
+  profile_memory: False
+  export_to_chrome: True # write Chrome trace JSON via tensorboard_trace_handler
+  trace_dir: profiles
+  filename_prefix: fit

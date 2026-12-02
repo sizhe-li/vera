@@ -32,9 +32,8 @@ class AdaptiveControllerCfg:
     gripper_gain_max_scale: float = 3.0
     enable_gripper_channel_adaptation: bool = True
     # Synthetic warm-start: initial mismatch_ema applied at every reset.
-    # Replaces the lost Mar-12 adaptive snapshot. mismatch_ema > 0 makes the
-    # controller start in a defensive regime (lower gain, higher lam) instead
-    # of full aggression at step 0.
+    # mismatch_ema > 0 makes the controller start in a defensive regime
+    # (lower gain, higher lam) instead of full aggression at step 0.
     initial_mismatch_ema: float = 0.0
 
 

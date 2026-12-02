@@ -1,51 +1,310 @@
-VERA — Turning Video Models into Generalist Robot Policies
+VERA: Turning Video Models into Generalist Robot Policies
 Copyright (c) 2026 The VERA authors.
 
-This product is released under the MIT License (see LICENSE). It includes or
-adapts third-party components that remain under their own licenses. Consult each
-upstream project for the authoritative license text before redistribution or
-commercial use.
+The code we wrote for this repository is released under the MIT License (see
+LICENSE). Many files come from other projects or are adapted from them. Those
+files keep their original licences, which are listed below together with the
+files they cover. The full licence texts are in LICENSES/. Where this file and a
+licence text differ, the licence text applies.
 
--------------------------------------------------------------------------------
-Bundled / adapted in this repository
--------------------------------------------------------------------------------
+Not everything in this repository is covered by the MIT License:
 
-* Wan2.1 (text-to-video / image-to-video diffusion backbone)
-  vera/video_model/algorithms/wan/
-  Copyright (c) Alibaba Group. Licensed under the Apache License 2.0.
-  https://github.com/Wan-Video/Wan2.1
+  - Section 1 lists code under licences whose conditions apply to copies.
+  - Section 3 lists code and assets whose licence is to be confirmed.
 
-* DiT — Scalable Diffusion Models with Transformers
-  Portions of the diffusion-transformer backbones under vera/idm/ are adapted
-  from facebookresearch/DiT. Copyright (c) Meta Platforms, Inc. (CC-BY-NC /
-  see upstream). https://github.com/facebookresearch/DiT
+Section 4 lists software, weights and data that are not in this repository and
+are installed or downloaded separately. Some of them are non-commercial.
 
-* EDM2 — Elucidating the Design Space of Diffusion-Based Generative Models
-  Portions of the network/preconditioning utilities are adapted from NVlabs/edm2.
-  Copyright (c) NVIDIA Corporation. Licensed under CC BY-NC-SA 4.0.
-  https://github.com/NVlabs/edm2
+The licence of Boyuan Chen's research template asks that this paragraph be kept:
 
-* CLIP / open_clip (image-text encoders)
-  Copyright (c) OpenAI / ML Foundations. Licensed under the MIT License.
-  https://github.com/openai/CLIP  ·  https://github.com/mlfoundations/open_clip
+  "This repo is using [Boyuan Chen](https://boyuan.space/)'s research template
+  [repo](https://github.com/buoyancy99/research-template). By its license, you
+  must keep the above sentence and this setence in `README.md` and the
+  `LICENSE` file to credit the author."
 
-* Research project template
-  Portions of the experiment/training scaffolding are adapted from the
-  research-template by Boyuan Chen. Licensed under the MIT License.
+The licences of DFoT and Diffusion Forcing ask that this paragraph be kept:
 
--------------------------------------------------------------------------------
-Required at install / run time (not vendored here)
--------------------------------------------------------------------------------
+  "This repo is forked from [Boyuan Chen](https://boyuan.space/)'s research
+  template [repo](https://github.com/buoyancy99/research-template). By its
+  license, you must keep the above sentence in `README.md` and the `LICENSE`
+  file to credit the author."
 
-* VGGT — Visual Geometry Grounded Transformer (IDM visual backbone)
-  Installed as a dependency from facebookresearch/vggt; weights pulled from
-  facebook/VGGT-1B. Copyright (c) Meta Platforms, Inc. / University of Oxford.
-  See upstream for license terms. https://github.com/facebookresearch/vggt
+===============================================================================
+1. Code under licences whose conditions apply to copies
+===============================================================================
 
-* CoTracker / AllTracker (point trackers used by the world-model planner)
-  Copyright (c) Meta Platforms, Inc. See upstream for license terms.
-  https://github.com/facebookresearch/co-tracker
+VGGT
+  Files:      vera/models/inverse_dynamics/jacobian/vggt_jacobian_field.py
+              (DPT head), vera/models/components/decoders/vggt.py
+  Source:     https://github.com/facebookresearch/vggt (vggt/heads/dpt_head.py)
+  Copyright:  Copyright (c) Meta Platforms, Inc. and affiliates.
+  Licence:    VGGT License. LICENSES/VGGT-License.txt
+  These two files are distributed under the VGGT License, not the MIT License.
+  Their use must follow its Acceptable Use Policy.
 
-Wan2.1 base weights (Wan-AI/Wan2.1-T2V-1.3B) and the VGGT-1B weights are
-distributed by their original authors under their own terms and are not
-re-hosted by this project.
+===============================================================================
+2. Code under permissive licences
+===============================================================================
+
+DFoT (History-Guided Video Diffusion)
+  Files:      most of vera/models/dfot/, vera/models/components/diffusion/,
+              vera/training/tasks/dfot/, vera/training/base.py,
+              vera/training/data_modules/,
+              vera/training/experiments/base_exp.py, vera/main.py and the
+              checkpoint, distributed, geometry, Hydra, Lightning, logging,
+              print, storage, torch and W&B helpers in vera/utils/
+  Source:     https://github.com/kwsong0113/diffusion-forcing-transformer
+  Copyright:  Copyright (c) 2025 Kiwhan Song, Boyuan Chen
+  Licence:    MIT, with the credit paragraph quoted above.
+              LICENSES/DFoT.MIT.txt
+
+Diffusion Forcing
+  Files:      vera/models/dfot/backbones/u_net/, vera/models/dfot/diffusion/
+              (through DFoT)
+  Source:     https://github.com/buoyancy99/diffusion-forcing
+  Copyright:  Copyright (c) 2024 Boyuan Chen
+  Licence:    MIT, with the credit paragraph quoted above.
+              LICENSES/diffusion-forcing.MIT.txt
+  Its U-Net and diffusion code build on denoising-diffusion-pytorch,
+  https://github.com/lucidrains/denoising-diffusion-pytorch,
+  Copyright (c) 2020 Phil Wang, MIT. LICENSES/denoising-diffusion-pytorch.MIT.txt
+
+Research template
+  Files:      the files whose header credits the template (vera/main.py,
+              vera/training/experiments/base_exp.py, vera/utils/ckpt_utils.py,
+              distributed_utils.py, lightning_utils.py, storage_utils.py,
+              torch_utils.py, wandb_utils.py)
+  Source:     https://github.com/buoyancy99/research-template
+  Copyright:  Copyright (c) 2024 Boyuan Chen
+  Licence:    MIT, with the credit paragraph quoted above.
+              LICENSES/research-template.MIT.txt
+
+Wan2.1
+  Files:      vera/models/wan/ (the files that carry the Alibaba Wan header)
+  Source:     https://github.com/Wan-Video/Wan2.1
+  Copyright:  Copyright 2024-2025 The Alibaba Wan Team Authors. All rights
+              reserved.
+  Licence:    Apache License 2.0. LICENSES/Wan2.1.Apache-2.0.txt
+  These files were changed from Wan2.1 in Large Video Planner (section 3) and
+  by us. Wan2.1's files include code from:
+    - diffusers schedulers, https://github.com/huggingface/diffusers,
+      Apache-2.0 (vera/models/wan/utils/fm_solvers.py, fm_solvers_unipc.py).
+      LICENSES/diffusers.Apache-2.0.txt
+    - transformers T5 and XLM-RoBERTa,
+      https://github.com/huggingface/transformers, Copyright 2018- The Hugging
+      Face team, Apache-2.0 (vera/models/wan/modules/t5.py, xlm_roberta.py).
+      LICENSES/transformers.Apache-2.0.txt
+    - CLIP, https://github.com/openai/CLIP, Copyright (c) 2021 OpenAI, MIT; and
+      open_clip, https://github.com/mlfoundations/open_clip, Copyright (c)
+      2012-2021 Gabriel Ilharco, Mitchell Wortsman, Nicholas Carlini, Rohan
+      Taori, Achal Dave, Vaishaal Shankar, John Miller, Hongseok Namkoong,
+      Hannaneh Hajishirzi, Ali Farhadi, Ludwig Schmidt, MIT
+      (vera/models/wan/modules/clip.py). LICENSES/CLIP.MIT.txt,
+      LICENSES/open_clip.MIT.txt
+
+PIPs++ (pips2)
+  File:       vera/tracking/visualization.py (grid helpers)
+  Source:     https://github.com/aharley/pips2
+  Copyright:  Copyright (c) 2022 Adam W. Harley
+  Licence:    MIT. LICENSES/PIPs2.MIT.txt
+
+NVIDIA NeMo (EMA callback)
+  File:       vera/utils/lightning_utils.py
+  Source:     https://github.com/NVIDIA/NeMo
+              (nemo/collections/common/callbacks/ema.py)
+  Copyright:  Copyright (c) 2022, NVIDIA CORPORATION & AFFILIATES. All rights
+              reserved.
+  Licence:    Apache License 2.0. LICENSES/NeMo.Apache-2.0.txt
+
+bio-diffusion
+  File:       vera/utils/lightning_utils.py
+  Source:     https://github.com/BioinfoMachineLearning/bio-diffusion
+  Copyright:  Copyright (c) 2023 BioinfoMachineLearning
+  Licence:    MIT. LICENSES/bio-diffusion.MIT.txt
+
+unet-pytorch
+  File:       vera/models/inverse_dynamics/jacobian/backbones/unet.py
+  Source:     https://github.com/jaxony/unet-pytorch
+  Copyright:  Copyright (c) 2017 Jackson Huang
+  Licence:    MIT. LICENSES/unet-pytorch.MIT.txt
+
+AllTracker
+  Files:      vera/tracking/visualization.py, vera/tracking/track_drawing.py,
+              vera/tracking/bremm.png (colour map; see also
+              vera/tracking/bremm.LICENSE)
+  Source:     https://github.com/aharley/alltracker
+  Copyright:  Copyright (c) 2025 Adam W. Harley
+  Licence:    MIT. LICENSES/AllTracker.MIT.txt
+
+Diffusion Policy
+  File:       vera/env_runner/mimicgen_runner.py
+  Source:     https://github.com/real-stanford/diffusion_policy
+  Licence:    MIT. LICENSES/Diffusion-Policy.MIT.txt
+  Notice:
+
+    Copyright (c) 2023 Columbia Artificial Intelligence and Robotics Lab
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the
+    "Software"), to deal in the Software without restriction, including
+    without limitation the rights to use, copy, modify, merge, publish,
+    distribute, sublicense, and/or sell copies of the Software, and to permit
+    persons to whom the Software is furnished to do so, subject to the
+    following conditions:
+
+    The above copyright notice and this permission notice shall be included
+    in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+    OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN
+    NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+    DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+    OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+    USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+gym-pusht
+  File:       vera/env_runner/env_wrappers/pusht_env.py
+  Source:     https://github.com/huggingface/gym-pusht
+  Copyright:  Copyright 2024 The Hugging Face team. All rights reserved.
+  Licence:    Apache License 2.0. LICENSES/gym-pusht.Apache-2.0.txt
+  gym-pusht is derived from Diffusion Policy (MIT, Copyright (c) 2023 Columbia
+  Artificial Intelligence and Robotics Lab). The file also shares lines with
+  the PushT environment of DINO-WM, https://github.com/gaoyuezhou/dino_wm,
+  Copyright (c) 2025 gaoyuezhou, MIT (LICENSES/DINO-WM.MIT.txt), which itself
+  derives from gym-pusht.
+
+DreamZero (policy server and client)
+  Files:      vera/server/protocol/websocket_policy_server.py,
+              websocket_policy_client.py, server_config.py
+  Source:     https://github.com/dreamzero0/dreamzero (eval_utils/)
+  Copyright:  Copyright 2025 NVIDIA Corporation
+  Licence:    Apache License 2.0. LICENSES/DreamZero.Apache-2.0.txt
+
+RoboArena (the origin of DreamZero's server and client)
+  Files:      vera/server/protocol/websocket_policy_server.py,
+              websocket_policy_client.py
+  Source:     https://github.com/robo-arena/roboarena
+  Copyright:  Copyright (c) 2025 robo-arena
+  Licence:    MIT. LICENSES/RoboArena.MIT.txt
+
+openpi (openpi-client)
+  Files:      vera/server/protocol/_msgpack_numpy.py, base_policy.py
+  Source:     https://github.com/Physical-Intelligence/openpi
+              (packages/openpi-client)
+  Copyright:  Physical Intelligence (the upstream licence names no holder).
+  Licence:    Apache License 2.0. LICENSES/openpi.Apache-2.0.txt
+
+Allegro-Sim environment package
+  Files:      allegro_env/
+  Licence:    MIT. allegro_env/LICENSE
+  allegro_env/README.md lists the files and the changes made to them. Some
+  model files in allegro_env/quasistatic_simulator/models/ come from other
+  projects:
+    - package.xml and box_0.06m.sdf come from quasistatic_simulator,
+      https://github.com/pangtao22/quasistatic_simulator, Copyright (c) 2021
+      pangtao22 (Tao Pang), MIT. LICENSES/quasistatic_simulator.MIT.txt
+      The cube model was changed.
+    - allegro_hand_description_right_curated_lowres_bigfinger.sdf is an edit
+      of Drake's Allegro hand model,
+      https://github.com/RobotLocomotion/drake, Copyright 2012-2022 Robot
+      Locomotion Group @ CSAIL, BSD-3-Clause. LICENSES/drake.BSD-3-Clause.txt
+      Drake's model is converted from allegro-hand-ros,
+      https://github.com/felixduvallet/allegro-hand-ros, whose licence Drake's
+      model folder gives as BSD. The file's header keeps that attribution.
+    - meshes/red_brick_diff_4k.png, the ground texture, is the 8-bit 4k
+      diffuse map of "Red Brick" from Poly Haven,
+      https://polyhaven.com/a/red_brick, by Rob Tuytel, CC0.
+  Some code in allegro_env/ follows other projects:
+    - crm/hardware_station/station.py (load_scenario, MakeHardwareStation)
+      and crm/hardware_station/pd_controlled_driver.py (the port wiring of
+      apply_pd_controlled_driver_config_sim) follow station.py and
+      scenarios.py of manipulation. AddTriad, AddMultibodyTriad and
+      AddMeshcatTriad in neural_jacobian_release/common/visualization.py are
+      taken from its scenarios.py and meshcat_utils.py.
+      https://github.com/RussTedrake/manipulation, Copyright (c) 2020-2024,
+      Massachusetts Institute of Technology, Copyright (c) 2020-2024, Russ
+      Tedrake, BSD-3-Clause. LICENSES/manipulation.BSD-3-Clause.txt
+    - The Scenario class in crm/hardware_station/station.py follows
+      examples/hardware_sim/hardware_sim.py of Drake, a file that Drake
+      releases under the MIT-0 License, which sets no conditions on copies.
+
+Credits (ideas or formats followed; no code copied):
+  - msgpack-numpy, https://github.com/lebedov/msgpack-numpy, Copyright (c)
+    2013-2022, Lev E. Givon (BSD-3-Clause): the array encoding that openpi
+    adapted.
+  - TeaCache, https://github.com/ali-vilab/TeaCache (Apache-2.0): the caching
+    rule in vera/models/wan/dit_cache.py.
+  - VGGT's point-map loss: the optional loss terms in
+    vera/training/losses/jacobian.py.
+
+===============================================================================
+3. Code and assets whose licence is to be confirmed
+===============================================================================
+
+Large Video Planner
+  Files:      vera/models/wan/ (its modified copy of Wan2.1, section 2),
+              vera/training/tasks/wan/, vera/utils/video_utils.py
+  Source:     https://github.com/buoyancy99/large-video-planner
+  Copyright:  the Large Video Planner authors.
+  Licence:    to be confirmed. The upstream repository has no licence file.
+              Its code builds on Wan2.1 (Apache-2.0) and on the research
+              template (MIT), whose terms apply to those parts.
+
+vera/env_runner/env_wrappers/light-gray-floor.png
+  The PushT background texture used to render the frames the released PushT
+  checkpoints were trained and evaluated on. Source and licence to be
+  confirmed.
+
+===============================================================================
+4. Not in this repository: installed or downloaded separately
+===============================================================================
+
+These come from their authors under the authors' terms. We do not
+redistribute them. Items marked NON-COMMERCIAL may not be used for commercial
+purposes.
+
+Software
+  - VGGT, https://github.com/facebookresearch/vggt: VGGT License.
+  - CoTracker, https://github.com/facebookresearch/co-tracker, loaded through
+    torch.hub: CC BY-NC 4.0. NON-COMMERCIAL.
+  - AllTracker, https://github.com/aharley/alltracker, used from a local
+    checkout: MIT.
+  - MegaFlow, https://github.com/cvg/megaflow: Apache-2.0.
+  - MimicGen, https://github.com/NVlabs/mimicgen: NVIDIA Source Code License,
+    for research or evaluation only. NON-COMMERCIAL.
+  - robomimic (MIT), robosuite (MIT), MuJoCo (Apache-2.0), gym-pusht
+    (Apache-2.0), Drake (BSD-3-Clause), DINO and DINOv2
+    (Apache-2.0).
+
+Weights
+  - VGGT-1B, https://huggingface.co/facebook/VGGT-1B: CC BY-NC 4.0.
+    NON-COMMERCIAL. The VGGT authors offer VGGT-1B-Commercial under the VGGT
+    License.
+  - CoTracker3, https://huggingface.co/facebook/cotracker3: CC BY-NC 4.0.
+    NON-COMMERCIAL.
+  - Wan2.1 (https://huggingface.co/Wan-AI), umt5-xxl, LVP
+    (https://huggingface.co/KempnerInstituteAI/LVP), DINOv2 and MegaFlow
+    (https://huggingface.co/Kristen-Z/MegaFlow): Apache-2.0 according to their
+    model cards.
+  - AllTracker (https://huggingface.co/aharley/alltracker) and DFoT
+    (https://huggingface.co/kiwhansong/DFoT): MIT according to their model
+    cards.
+
+Hosted VERA checkpoints (https://huggingface.co/sizhe-lester-li/VERA)
+  - idm-droid/ and idm-mimicgen-285ouq1q/ include the VGGT-1B weights and are
+    CC BY-NC 4.0. NON-COMMERCIAL. idm-mimicgen/ needs VGGT-1B at run time.
+    The model card gives the licence of each folder.
+
+Data used to train the hosted checkpoints
+  - PushT demonstrations, Diffusion Policy
+    (https://github.com/real-stanford/diffusion_policy): MIT.
+  - PushT noise data (expert trajectories replayed with added noise), DINO-WM
+    (https://github.com/gaoyuezhou/dino_wm): terms to be confirmed.
+  - MimicGen datasets
+    (https://huggingface.co/datasets/amandlek/mimicgen_datasets): CC BY 4.0.
+  - robomimic datasets
+    (https://huggingface.co/datasets/robomimic/robomimic_datasets): MIT.
+  - DROID: CC BY 4.0 according to its dataset card; to be confirmed on the
+    DROID project page.
+  - Allegro-Sim renders used to train omni-wan/: terms to be confirmed.

@@ -1,4 +1,4 @@
-# okto/env_runner/pusht_image_env.py
+"""PushT gym wrapper with an image observation."""
 import cv2
 import gymnasium as gym
 import numpy as np
@@ -17,7 +17,8 @@ class PushTImageEnv(gym.Wrapper):
         super().__init__(env)
         self.render_size = render_size
 
-        # Build new observation space
+        # Build new observation space; _obs returns the state as float32
+        state_space = self.env.observation_space
         self.observation_space = gym.spaces.Dict(
             {
                 "image": gym.spaces.Box(
@@ -32,7 +33,11 @@ class PushTImageEnv(gym.Wrapper):
                     shape=(self.render_size, self.render_size, 3),
                     dtype=np.float32,
                 ),
-                "state": self.env.observation_space,
+                "state": gym.spaces.Box(
+                    low=state_space.low.astype(np.float32),
+                    high=state_space.high.astype(np.float32),
+                    dtype=np.float32,
+                ),
             }
         )
 

@@ -3,14 +3,13 @@
 Load once, sample once, then adapt layout:
 
     sources.py       -> resolve episode paths per source (DROID/allegro_sim/mimicgen/pusht)
-    packed.py        -> packed-NPZ codec (qint8/zstd) [reused from okto loaders]
-    frame_sampler.py -> ONE fps-aware temporal sampler                       [implemented]
+    packed.py        -> packed-NPZ reader (JPEG RGB, qint8 flow, trajectory arrays)
+    frame_sampler.py -> one fps-aware temporal sampler
     view_loader.py   -> load every view separately -> [T, V, C, H, W]
-    layout.py        -> view-layout adapter: "separate" (IDM) | "tiled" (WM) [implemented]
+    layout.py        -> view-layout adapter: "separate" (IDM) | "tiled" (WM)
 
-``frame_sampler`` and ``layout`` are fully implemented + unit-tested (pure logic, no data). The
-data-backed pieces (``view_loader``, ``sources``, ``packed``) carry the contract + DROID skeleton in
-Phase 0; the decord/packed decoding is ported in Phase 3.
+``frame_sampler`` and ``layout`` are pure logic with no I/O. ``view_loader``, ``sources`` and
+``packed`` read the data on disk (decord for videos, NPZ for packed episodes).
 """
 
 from vera.datasets.core.frame_sampler import (

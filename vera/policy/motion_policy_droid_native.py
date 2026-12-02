@@ -1,11 +1,10 @@
-"""Clean-slate MotionPolicy for deploying okto dynamics models on the
-Franka Research 3 via the DROID bridge.
+"""MotionPolicy for deploying DROID dynamics models on the Franka Research 3.
 
-Contract: the controller's raw du lives in training-normalized [-1, 1]
-space (symmetric_percentile, 90th percentile per dim). This subclass
-emits du unchanged. The DROID runner on NORA denormalizes using the
-action_abs_scale advertised on the websocket handshake and applies its
-own safety clipping before sending to polymetis.
+The IDM is trained on actions normalized to [-1, 1] (symmetric_percentile,
+90th percentile per dim). Its Jacobian is denormalized before the solve, so
+du comes out in physical units and the handshake advertises
+actions_already_metric=True; the robot-side client must not rescale it and
+applies its own safety clipping before sending commands to polymetis.
 
 Supports both SE3-delta (dim_u=7) and joint-delta (dim_u=8) dynamics
 checkpoints. The action_mode is discovered from the dynamics model's
@@ -14,6 +13,7 @@ _loaded_normalization_metadata at init and echoed in get_wire_metadata().
 
 from dataclasses import dataclass
 import json
+import logging
 from typing import Any
 
 import torch
@@ -25,12 +25,12 @@ from vera.datasets.normalization import compute_jacobian_action_scales
 from .base_policy import PolicyObservation
 from .motion_policy import MotionPolicy, MotionPolicyCfg
 
+logger = logging.getLogger(__name__)
 
 # Training-time view id mapping for DROID image_jacobian checkpoints.
 # The training dataset (droid_se3_normalized_merged) stacks cameras in the
-# order `camera.views: ["wrist", "exterior_1", "exterior_2"]` (see
-# okto/configurations/dataset/camera/droid.yaml), so the image_jacobian's
-# `view_ids = arange(V)` assignment bakes in:
+# order `camera.views: ["wrist", "exterior_1", "exterior_2"]`, so the
+# image_jacobian's `view_ids = arange(V)` assignment bakes in:
 #   view_id 0 → wrist  (hand camera)
 #   view_id 1 → exterior_1 (varied camera 1)
 #   view_id 2 → exterior_2 (varied camera 2)
@@ -62,12 +62,11 @@ class MotionPolicyDroidNativeCfg(MotionPolicyCfg):
 
 
 class MotionPolicyDroidNative(MotionPolicy):
-    """MotionPolicy variant that emits training-normalized du directly.
+    """MotionPolicy variant that emits the solved du in physical units.
 
-    The whole point of this subclass is to *not* apply hand-crafted scale
-    knobs on top of the controller output. All deployment-specific
-    denormalization and clipping lives on the DROID bridge side, which
-    reads the normalization metadata from the websocket handshake.
+    No scaling is applied after the solve; clipping lives on the robot side.
+    The solve itself weights the camera views (_DROID_VIEW_SOLVE_WEIGHTS) and
+    can zero Jacobian columns or normalize per-view flow (both off by default).
     """
 
     cfg: MotionPolicyDroidNativeCfg
@@ -78,10 +77,6 @@ class MotionPolicyDroidNative(MotionPolicy):
         self._validate_dynamics_metadata()
 
     def _validate_dynamics_metadata(self) -> None:
-        # FSDP workers (rank > 0) skipped dynamics loading in MotionPolicy.__init__,
-        # so there is nothing to validate — they only participate in WAN collectives.
-        if self.dynamics_model is None:
-            return
         meta = self.get_dynamics_normalization_metadata()
         action_mode = meta.get("action_mode")
         if action_mode not in ("se3_delta", "joint_delta"):
@@ -225,8 +220,14 @@ class MotionPolicyDroidNative(MotionPolicy):
         J_phys = J_norm * oflow_abs_scale / action_abs_scale
 
         With J_phys the solve `J_phys @ du = y_pixels` produces du in
-        physical units directly. Same math as _denormalize_vis_jacobian_flat.
+        physical units directly.
         """
+        # Manual-broadcast denormalization mirroring
+        # motion_policy_allegro._denormalize_allegro_jacobian_pixel — delegating
+        # to normalization.denormalize_jacobian_tensor does not work here because
+        # that helper's _flow_channel_stat_tensor places the flow-scale vector at
+        # shape[-3], which for a 4D [b, n, s, c] tensor points at the pixel-count
+        # axis (n), not the flow-component axis (s), and the broadcast fails.
         if J_flat.ndim != 3 or J_flat.shape[-2] % state_dim != 0:
             return J_flat
         meta = self.get_dynamics_normalization_metadata()
@@ -311,8 +312,8 @@ class MotionPolicyDroidNative(MotionPolicy):
                 getattr(self, "robot_name", meta.get("robot_name", ""))
             ),
             "actions_already_metric": True,
-            # Per-ckpt runtime budget — Nora reads these to size its
-            # refill-between-chunks and avoid hardcoding 9/16/24 per recipe.
+            # Per-ckpt runtime budget — the robot-side client reads these to size
+            # its refill-between-chunks and avoid hardcoding 9/16/24 per recipe.
             "context_frames": int(self.context_frames),
             "action_chunk_horizon": int(self.cfg.action_chunk_horizon),
             "n_action_steps": int(self.cfg.n_action_steps),
@@ -325,18 +326,18 @@ class MotionPolicyDroidNative(MotionPolicy):
         }
 
     # ── Per-view Jacobian solve weights ──────────────────────────────────
-    # Downweight exterior cameras relative to the wrist camera so the
-    # least-squares solver favours the wrist view's gradients.
-    # Keys follow _DROID_VIEW_ID_LOOKUP; default weight is 1.0 (wrist).
+    # Jacobian rows and flow of the two exterior cameras are weighted 10x
+    # relative to the wrist camera. Exterior Jacobians and flows are much
+    # smaller than the wrist's, and a view's
+    # contribution to JᵀW²y scales as w²·‖J‖·‖y‖, so with equal weights the
+    # wrist view decides the solve. 10x keeps exterior noise from being
+    # amplified while still letting a real exterior signal override the wrist.
+    # _per_view_flow_normalize (below) rescales each view's flow instead.
+    # Keys follow _DROID_VIEW_ID_LOOKUP; other keys get 1.0, and
+    # configure_runtime(view_solve_weights=...) overrides these.
     _DROID_VIEW_SOLVE_WEIGHTS: dict[str, float] = {
         "wrist": 1.0,
         "hand": 1.0,
-        # 10x boost (was 30): with the measured ‖J_ext‖ ~= 2.5 and typical
-        # ext ‖y‖ ~= 0.1 px vs wrist ‖J‖ ~= 80, ‖y‖ ~= 10 px, the
-        # contribution to JᵀW²y scales as w²·‖J‖·‖y‖. A 10x ext weight
-        # keeps ext from being amplified by noise while still letting it
-        # override the wrist when its signal is real. For a more
-        # principled fix, toggle _per_view_flow_normalize=True below.
         "exterior_1": 10.0,
         "varied_1": 10.0,
         "exterior_2": 10.0,
@@ -445,8 +446,9 @@ class MotionPolicyDroidNative(MotionPolicy):
         - debug_dump_enabled: bool — toggle per-chunk .npz dumps.
         - debug_dump_dir: str — override dump directory path.
         - tracker_backend / alltracker_* / cotracker_* / megaflow_* — hot-swap
-          the feedback tracker. Drops the cached instance so the next infer
-          rebuilds it via `build_motion_tracker` with the new config.
+          the planner's tracker, whose tracks the actions are solved from, and
+          the adaptive feedback tracker. The planner's tracker is rebuilt at
+          once and its backend returned as ``tracker["tracker_built"]``.
         """
         view_weights = kwargs.pop("view_solve_weights", None)
         zero_dims = kwargs.pop("jacobian_zero_action_dims", None)
@@ -481,19 +483,24 @@ class MotionPolicyDroidNative(MotionPolicy):
                 if hasattr(planner_cfg, key):
                     setattr(planner_cfg, key, value)
                     tracker_applied[key] = value
-            # Drop the cached feedback tracker so the next call rebuilds with
-            # the new backend / params. `_get_feedback_tracker` is the single
-            # consumer (motion_policy_adaptive.py:424-434).
+            reconfigure_planner_tracker = getattr(
+                self.motion_planner, "reconfigure_motion_tracker", None
+            )
+            if reconfigure_planner_tracker is not None:
+                reconfigure_planner_tracker(**tracker_applied)
+            # The feedback tracker is rebuilt on its next use (_get_feedback_tracker).
             prev_tracker = getattr(self, "_feedback_tracker", None)
             if prev_tracker is not None:
                 tracker_applied["tracker_rebuilt_from"] = type(prev_tracker).__name__
                 self._feedback_tracker = None
                 del prev_tracker
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             tracker_applied["current_tracker_backend"] = str(planner_cfg.tracker_backend)
+            if reconfigure_planner_tracker is not None:
+                tracker_applied["tracker_built"] = self.motion_planner.motion_tracker_backend()
             applied["tracker"] = tracker_applied
-            print(f"[configure_runtime] tracker swapped: {tracker_applied}", flush=True)
+            logger.info("[configure_runtime] tracker swapped: %s", tracker_applied)
 
         if view_weights is not None:
             # Copy the class-level dict into an instance-level override so
@@ -545,7 +552,7 @@ class MotionPolicyDroidNative(MotionPolicy):
             ),
         }
         text = json.dumps(payload, sort_keys=True)
-        print(f"[jacobian-zero-dims] {text}", flush=True)
+        logger.info("[jacobian-zero-dims] %s", text)
 
     def _control_motion_mask(
         self,
@@ -595,75 +602,22 @@ class MotionPolicyDroidNative(MotionPolicy):
             start = end
         return base_mask * weights
 
-    def _denormalize_vis_jacobian_flat(
-        self, J_flat: Tensor, state_dim: int = 2
-    ) -> Tensor:
-        # Manual-broadcast denormalization mirroring
-        # motion_policy_allegro._denormalize_allegro_jacobian_pixel — delegating
-        # to normalization.denormalize_jacobian_tensor does not work here because
-        # that helper's _flow_channel_stat_tensor places the flow-scale vector at
-        # shape[-3], which for a 4D [b, n, s, c] tensor points at the pixel-count
-        # axis (n), not the flow-component axis (s), and the broadcast fails.
-        if J_flat.ndim != 3 or J_flat.shape[-2] % state_dim != 0:
-            return J_flat
-        meta = self.get_dynamics_normalization_metadata()
-        action_abs_scale = meta.get("action_abs_scale") if meta else None
-        if not action_abs_scale:
-            return J_flat
-
-        cmd_dim = int(J_flat.shape[-1])
-        # [b, n*s, c] → [b, n, s, c]
-        J = rearrange(J_flat, "b (n s) c -> b n s c", s=state_dim)
-
-        # J_phys = J_model * (oflow_abs_scale / action_abs_scale).
-        # `compute_jacobian_action_scales` already returns the reciprocal
-        # `1/action_abs_scale` (scaled by any du_scale pre-factor), so we
-        # multiply by it and by oflow_abs_scale directly.
-        action_scales_list = compute_jacobian_action_scales(
-            action_dim=cmd_dim,
-            du_scale=float(meta.get("du_scale", 1.0)),
-            action_abs_scale=action_abs_scale,
-            action_mean=meta.get("action_mean"),
-            action_std=meta.get("action_std"),
-            action_min=meta.get("action_min"),
-            action_max=meta.get("action_max"),
-        )
-        action_scale = torch.as_tensor(
-            action_scales_list, dtype=J.dtype, device=J.device
-        ).view(1, 1, 1, cmd_dim)
-
-        oflow_abs_scale = meta.get("oflow_abs_scale") if meta else None
-        if oflow_abs_scale is not None:
-            flow_scale = torch.as_tensor(
-                oflow_abs_scale, dtype=J.dtype, device=J.device
-            ).view(1, 1, state_dim, 1)
-            J = J * flow_scale * action_scale
-        else:
-            J = J * action_scale
-
-        return rearrange(J, "b n s c -> b (n s) c")
-
-    def _denormalize_vis_frames(
-        self, vis_frames: list[dict[str, Any]]
-    ) -> list[dict[str, Any]]:
-        # No-op: the Jacobian is already denormalized in
-        # _compute_jacobian_from_rgb_tensor, so vis frames contain
-        # physical-unit Jacobians. No further denormalization needed.
+    def _log_vis_jacobian_stats_once(self, vis_frames: list[dict[str, Any]]) -> None:
+        # The vis frames already hold physical-unit Jacobians (denormalized in
+        # _compute_jacobian_from_rgb_tensor); log their range once per policy.
         if not getattr(self, "_printed_jacobian_stats", False):
             for frame in vis_frames:
                 J = frame.get("jacobian")
                 if J is None:
                     continue
-                print(
+                logger.info(
                     f"[MotionPolicyDroidNative] jacobian (already physical):\n"
                     f"  shape={tuple(J.shape)} "
                     f"min={float(J.min()):+.5f} max={float(J.max()):+.5f} "
-                    f"abs_mean={float(J.abs().mean()):.5f}",
-                    flush=True,
+                    f"abs_mean={float(J.abs().mean()):.5f}"
                 )
                 self._printed_jacobian_stats = True
                 break
-        return vis_frames
 
     def _flow_rgb_chunk_to_actions(
         self,
@@ -683,10 +637,7 @@ class MotionPolicyDroidNative(MotionPolicy):
             source_view_widths,
             lam_override=lam_override,
         )
-        self._denormalize_vis_frames(vis_frames)
-        # Mechanism A (thin DROID-only dump) removed — Mechanism B's
-        # _dump_policy_chunk_trajectory is the canonical recorder
-        # (rgb + q_robot + per-frame jacobians, per-run subdir).
+        self._log_vis_jacobian_stats_once(vis_frames)
         return actions, vis_frames
 
     def _track_rgb_chunk_to_actions(
@@ -707,83 +658,5 @@ class MotionPolicyDroidNative(MotionPolicy):
             target_rgb=target_rgb,
             lam_override=lam_override,
         )
-        self._denormalize_vis_frames(vis_frames)
-        # Mechanism A (thin DROID-only dump) removed — Mechanism B's
-        # _dump_policy_chunk_trajectory is the canonical recorder.
+        self._log_vis_jacobian_stats_once(vis_frames)
         return actions, vis_frames
-
-    # ── Debug dump ────────────────────────────────────────────────────
-    # Mechanism A (thin per-chunk dump) is deprecated; default off. Mechanism
-    # B (motion_policy._dump_policy_chunk_trajectory) is the canonical recorder
-    # — per-run `run_<ts>_pid<pid>/` subdir + rgb / q_robot / per-frame
-    # jacobians + budget tracking. Configured via cfg.debug_dump_enabled +
-    # cfg.debug_dump_dir (CLI in start_server_droid.py defaults both on).
-    _DEBUG_DUMP_DIR = None
-    _debug_chunk_idx = 0
-
-    def _dump_debug_chunk(
-        self, path_kind: str, actions: Tensor, vis_frames: list[dict], obs: Any = None
-    ) -> None:
-        """Save per-chunk tensors (flow/disp, jacobian, tracks, du) to disk
-        for post-hoc inspection. One .npz per chunk. Disable by setting
-        _DEBUG_DUMP_DIR to None."""
-        import os
-        import numpy as np
-
-        if not self._DEBUG_DUMP_DIR:
-            return
-        os.makedirs(self._DEBUG_DUMP_DIR, exist_ok=True)
-
-        idx = MotionPolicyDroidNative._debug_chunk_idx
-        MotionPolicyDroidNative._debug_chunk_idx += 1
-
-        payload: dict[str, Any] = {
-            "path_kind": path_kind,
-            "actions": actions.detach().cpu().numpy(),  # [B, T, dim_u] physical du
-            "view_keys": list(obs.view_keys) if (obs is not None and obs.view_keys) else [],
-            "view_weights": [self._view_weight_for_key(k) for k in (obs.view_keys or [])] if obs is not None else [],
-        }
-        if vis_frames:
-            frame0 = vis_frames[0]
-            # Jacobian: already physical after _denormalize_vis_frames (no-op now)
-            J = frame0.get("jacobian")
-            if J is not None:
-                payload["jacobian_first"] = J.detach().cpu().numpy()
-            # Flow or disp
-            if "flow" in frame0 and frame0["flow"] is not None:
-                payload["flow_first"] = frame0["flow"].detach().cpu().numpy()
-            if "curr_track" in frame0 and frame0["curr_track"] is not None:
-                payload["curr_track_first"] = frame0["curr_track"].detach().cpu().numpy()
-            if "trgt_track" in frame0 and frame0["trgt_track"] is not None:
-                payload["trgt_track_first"] = frame0["trgt_track"].detach().cpu().numpy()
-            # Per-timestep action summary stats (cheaper than full tensors)
-            payload["num_vis_frames"] = len(vis_frames)
-
-        # Summaries for quick grep
-        acts_np = payload["actions"]
-        action_stats = {
-            "dim": int(acts_np.shape[-1]),
-            "T": int(acts_np.shape[1]) if acts_np.ndim >= 2 else 1,
-            "abs_mean_per_dim": acts_np.reshape(-1, acts_np.shape[-1]).__abs__().mean(0).tolist(),
-            "mean_per_dim": acts_np.reshape(-1, acts_np.shape[-1]).mean(0).tolist(),
-            "max_abs_per_dim": acts_np.reshape(-1, acts_np.shape[-1]).__abs__().max(0).tolist(),
-        }
-        payload["action_stats"] = action_stats
-
-        out_path = os.path.join(
-            self._DEBUG_DUMP_DIR, f"chunk_{idx:05d}_{path_kind}.npz"
-        )
-        try:
-            np.savez_compressed(out_path, **{k: np.asarray(v, dtype=object) if isinstance(v, (list, dict)) else v for k, v in payload.items()})
-            # Print a concise one-liner so it also shows up in tmux log
-            print(
-                f"[debug-dump] chunk={idx:05d} kind={path_kind} "
-                f"du_abs_mean={np.mean(action_stats['abs_mean_per_dim']):.4f} "
-                f"du_mean_per_dim={['%+.4f' % v for v in action_stats['mean_per_dim']]} "
-                f"view_keys={payload['view_keys']} "
-                f"view_weights={payload['view_weights']} "
-                f"-> {out_path}",
-                flush=True,
-            )
-        except Exception as exc:  # pragma: no cover
-            print(f"[debug-dump] WARN failed to save {out_path}: {exc}", flush=True)

@@ -1,15 +1,16 @@
-# Combined 4-environment mixture for the cross-embodiment WAN/OMNI retrain.
-# Self-contained port of flow-planner configurations/dataset/combined_4env.yaml.
-# Consumed by vera.datasets.mixture.MixtureDataset (NO import flow_planner / okto).
+# Combined 4-environment mixture for the cross-embodiment WAN planner (omni-wan).
+# Consumed by vera.datasets.mixture.MixtureDataset.
 #
 # Each subset keeps its NATIVE (fps, width, per-view aspect, pad_views_to); the
 # mixture black-pads each post-tile frame to a common canvas (pad_to_width=576) so
 # every batch element is [T=37, 3, 128, 576]. Per-subset filled / black extents:
 #   DROID 576/0 · Allegro_sim 384/192 · Allegro_real 256/320 · MimicGen 256/320.
 #
-# Subset cfgs are inlined under `subset/<name>` (vera registry reads flow-planner
-# field names directly). MixtureDataset forwards outer fields to each subset EXCEPT
-# those in `propagate_skip` (width, pad_views_to) so per-subset native sizing holds.
+# Subset cfgs are inlined under `subset/<name>` and read by vera/datasets/registry.py.
+# Each subset reads metadata_path, a CSV name under its data_root (an absolute path
+# also works). Without metadata_path, the source takes the first matching CSV there.
+# MixtureDataset forwards outer fields to each subset EXCEPT those in
+# `propagate_skip` (width, pad_views_to) so per-subset native sizing holds.
 
 # --- uniform (propagated) fields ---
 name: combined_4env
@@ -32,8 +33,8 @@ debug: false
 subset/allegro_sim:
   name: allegro_sim
   layout: tiled
-  data_root: /path/to/data/kitti/allegro_sim/
-  metadata_path: /path/to/flow-planner/datasets/allegro_apptainer_directional.csv
+  data_root: ${oc.env:VERA_DATA_PREFIX,/path/to/data}/allegro_sim
+  metadata_path: allegro_apptainer_directional.csv
   height: 128
   width: 384
   n_frames: 37
@@ -45,27 +46,28 @@ subset/allegro_sim:
   pad_to_width: 576
   download: {override_fps: 10, views: ["camera_0_rgb", "camera_1_rgb", "camera_2_rgb"]}
 
+# Real Allegro hand video from two cameras. Set concat_views and download.views to the
+# two view names of your metadata CSV.
 subset/allegro_real:
   name: allegro_real
   layout: tiled
-  data_root: /path/to/data/jacobian/allegro_real_v2
-  metadata_path: /path/to/flow-planner/datasets/allegro_real_v2_metadata.csv
+  data_root: ${oc.env:VERA_DATA_PREFIX,/path/to/data}/allegro_real
   height: 128
   width: 256
   n_frames: 37
   fps: 10
-  concat_views: ["211122063441_rgb", "211522062345_rgb"]
+  concat_views: ???
   trim_mode: random_cut
   pad_mode: pad_last
   load_optical_flow: false
   pad_to_width: 576
-  download: {override_fps: 50, views: ["211122063441_rgb", "211522062345_rgb"]}
+  download: {override_fps: 50, views: "???"}
 
 subset/mimicgen:
   name: mimicgen
   layout: tiled
-  data_root: /path/to/data/kitti/mimicgen_datasets_rendered_compressed/core
-  metadata_path: /path/to/flow-planner/datasets/mimicgen_all_dualview_metadata.csv
+  data_root: ${oc.env:VERA_DATA_PREFIX,/path/to/data}/mimicgen
+  metadata_path: mimicgen_all_dualview_metadata.csv
   height: 128
   width: 256
   n_frames: 37
@@ -80,7 +82,7 @@ subset/mimicgen:
 subset/droid_flow:
   name: droid_flow
   layout: tiled
-  data_root: /path/to/data/acid/droid_raw/1.0.1
+  data_root: ${oc.env:VERA_DATA_PREFIX,/path/to/data}/droid
   metadata_path: metadata_droid_raw_mv_cleaned_captioned.csv
   height: 128
   width: 576

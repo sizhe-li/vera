@@ -1,8 +1,8 @@
 """Policy interface the transport serves (replaces openpi_client.base_policy.BasePolicy).
 
-A policy owns ALL episode state (frame/latent history, AR KV-cache). The transport never
+A policy owns ALL episode state (frame/latent history and any planner cache). The transport never
 holds state. ``infer`` returns a dict (the action chunk lives under ``action``); ``reset``
-clears the policy + flushes artifacts. See SERVER_PROTOCOL_SPEC.md §0/§6.
+clears the policy + flushes artifacts.
 """
 from __future__ import annotations
 

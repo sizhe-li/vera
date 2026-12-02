@@ -1,0 +1,98 @@
+defaults:
+  - base_pytorch_algo
+  - backbone: u_net3d_small
+
+name: dfot_motion_policy_joint
+
+# dataset-dependent configurations
+x_shape: ${dataset.observation_shape}
+max_frames: ${dataset.max_frames}
+n_frames: ${dataset.n_frames}
+frame_skip: ${dataset.frame_skip}
+context_frames: ${dataset.context_length}
+latent: ${dataset.latent}
+data_mean: ${dataset.data_mean}
+data_std: ${dataset.data_std}
+
+# No external conditioning: use concatenated [rgb; flow] as xs instead
+external_cond_dim: 0
+external_cond_stack: false
+external_cond_processing: null
+
+# training hyperparameters
+# supervision: flow (reconstruction only) | tracks (motion track loss only) | flow+tracks (both)
+supervision: flow
+# scale flow (reconstruction) and track losses; both default 1.0
+flow_loss_weight: 1.0
+track_loss_weight: 1.0
+compile: False
+weight_decay: 1e-3
+optimizer_beta: [0.9, 0.99]
+lr_scheduler:
+  name: constant_with_warmup
+  num_warmup_steps: 5000
+noise_level: random_independent
+uniform_future:
+  enabled: false
+fixed_context:
+  enabled: false
+  indices: null # defaults to context_frames
+  dropout: 0
+variable_context:
+  enabled: false
+  prob: 0
+  dropout: 0
+
+# sampling scheme
+chunk_size: -1
+scheduling_matrix: full_sequence
+
+diffusion:
+  is_continuous: False
+  timesteps: 1000
+  # Charbonnier loss on optical flow channels (clean on-off). When true, flow channels use
+  # Charbonnier instead of MSE; flow_channel_range is [start, end) (default [3, 5] = channels 3,4).
+  flow_charbonnier_loss: false
+  flow_channel_range: [3, 5]
+  # Per-channel noise: for first n_context_tokens, apply zero noise to pixel_motion channels.
+  # Set enabled: true to use; default disabled for backward compatibility.
+  context_channel_noise:
+    enabled: true
+    zero_noise_channel_range: [3, 5]  # channels 3-4 (pixel_motion)
+  beta_schedule: cosine
+  schedule_fn_kwargs:
+    shift: 1.0
+  use_causal_mask: False
+  clip_noise: 20.0
+  # training
+  objective: pred_v
+  loss_weighting:
+    strategy: fused_min_snr
+    snr_clip: 5.0
+    cum_snr_decay: 0.9
+  # sampling
+  sampling_timesteps: 50
+  ddim_sampling_eta: 0.0
+  # (For full sequence diffusion)
+  reconstruction_guidance: 0.0
+
+checkpoint:
+  reset_optimizer: False
+  strict: True
+
+# video generation tasks
+tasks:
+  prediction:
+    enabled: True
+    history_guidance:
+      name: conditional
+    keyframe_density: null
+    sliding_context_len: null
+
+# logging
+logging:
+  deterministic: 0
+  loss_freq: 100
+  grad_norm_freq: 100
+  max_num_videos: 8
+

@@ -1,10 +1,10 @@
-# WAN text-to-video training algorithm config (vera self-contained port of
-# flow-planner configurations/algorithm/wan_t2v.yaml).
+# WAN text-to-video training algorithm config.
 #
-# Consumed by vera.video_model.algorithms.wan.wan_t2v.WanTextToVideo, registered
-# into the IDM algorithm registry by VideoGenerationExperiment with cfg_cls=None
-# (raw DictConfig passthrough). Defaults here are the 1.3B T2V base; the OMNI 14B
-# I2V finetune lives in wan_i2v.yaml which overrides the model/clip/in_dim fields.
+# Consumed by vera.training.tasks.wan.wan_t2v.WanTextToVideo, which the BUILTINS
+# table in vera/training/registry.py declares with no cfg class (the raw DictConfig
+# is passed through). Defaults here are the 1.3B T2V base; the cross-embodiment 14B
+# I2V finetune (omni-wan) lives in wan_i2v.yaml, which overrides the model/clip/in_dim
+# fields. The policy server also reads this file directly as a fallback planner config.
 
 defaults:
   - base_pytorch_algo   # inherits debug + lr=${experiment.training.lr}
@@ -58,12 +58,10 @@ neg_prompt: "worst quality, low quality, jpeg artifacts, ugly, deformed, blurry,
 hist_guidance: 2.0
 sliding_hist: 1
 gradient_checkpointing_rate: 1.0
-max_text_tokens: 512
 
 vae_num_views: 1
 
 logging:
-  loss_freq: 1
   loss_smooth_interval: 10
   video_freq: 100
   val_vis_freq: 1000
@@ -71,18 +69,15 @@ logging:
   step0_vis: false        # disable step-0 visualization (heavy AR sampling) for training.
   fps: 4
 
-serving:
-  port: 6688
-
 text_encoder:
   text_len: 512
   text_dim: 4096
   compile: false
   name: google/umt5-xxl
-  ckpt_path: /path/to/flow-planner/data/ckpts/Wan2.1-T2V-1.3B/models_t5_umt5-xxl-enc-bf16.pth
+  ckpt_path: ${oc.env:VERA_WAN_CKPT_ROOT,./vera-ckpts/Wan2.1-T2V-1.3B}/models_t5_umt5-xxl-enc-bf16.pth
 
 vae:
-  ckpt_path: /path/to/flow-planner/data/ckpts/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth
+  ckpt_path: ${oc.env:VERA_WAN_CKPT_ROOT,./vera-ckpts/Wan2.1-T2V-1.3B}/Wan2.1_VAE.pth
   compile: false
   z_dim: 16
   stride: [4, 8, 8]
@@ -90,7 +85,7 @@ vae:
   std: [2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743, 3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160]
 
 model:
-  ckpt_path: /path/to/flow-planner/data/ckpts/Wan2.1-T2V-1.3B
+  ckpt_path: ${oc.env:VERA_WAN_CKPT_ROOT,./vera-ckpts/Wan2.1-T2V-1.3B}
   tuned_ckpt_path: null
   compile: false
   model_type: t2v

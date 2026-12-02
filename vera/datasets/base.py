@@ -1,24 +1,21 @@
 """Base unified dataset: sample frames -> load views separately -> adapt layout.
 
 The two consumer datasets differ ONLY in the final ``layout`` and output dict keys. Everything else
-(episode selection, fps-aware frame sampling, per-view loading) is shared, which is the whole point of
-the unification.
+(episode selection, fps-aware frame sampling, per-view loading) is shared.
 
-For the packed (action) datasets (robomimic/mimicgen/iiwa/pusht) this module also derives the
-inverse-dynamics target ``du`` and applies action + flow normalization, ported from okto
-``datasets/action/robomimic_dataset.py`` and ``datasets/action/loaders/action_loader.py`` — so the
-self-contained core emits ``du`` / ``rgb`` / ``flow`` in the SAME keys/shapes/normalization the okto
-``RobomimicDataset`` produced, with NO ``import okto``.
+For the packed (action) datasets (robomimic/mimicgen/pusht) this module also derives the
+inverse-dynamics target ``du`` (see ``core/actions.py``) and applies action + flow normalization,
+returning ``du`` / ``rgb`` / ``flow``.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-try:  # torch.utils.data is optional at import time for the Phase-0 pure-logic tests
+try:  # torch.utils.data is optional at import time, for the pure-logic tests
     from torch.utils.data import Dataset as _TorchDataset
 except Exception:  # pragma: no cover
     _TorchDataset = object  # type: ignore
@@ -43,10 +40,10 @@ class DatasetConfig:
     pad_position: str = "right"
     load_flow: bool = False
 
-    # --- video-model (WAN/OMNI) extras ---
+    # --- video-model (WAN) extras ---
     # Black-pad the post-tile canvas width to this (combined_4env: 576). None = no pad.
     pad_to_width: Optional[int] = None
-    # Prepended to every prompt (flow-planner cfg.id_token); usually "".
+    # Prepended to every prompt; usually "".
     id_token: str = ""
     # i2v vs t2v — only affects which keys the contract advertises (the first frame is
     # always videos[:1]); kept for cfg fidelity.
@@ -54,15 +51,15 @@ class DatasetConfig:
 
     # --- packed / action (IDM) extras — all driven by the dataset cfg, not hardcoded ---
     # When True, derive ``du`` (SE3 finite-diff twist + gripper) and apply action/flow
-    # normalization in __getitem__ (the okto RobomimicDataset behavior).
+    # normalization in __getitem__.
     derive_action: bool = False
     linearize: int = 1                  # t -> t+linearize transition for du / flow
     overfit_idx: Optional[int] = None   # pin to one episode (validation viz)
-    # SE3 finite-diff action raw scales (okto RobomimicLiftSE3DeltaAction defaults).
+    # SE3 finite-diff action raw scales.
     se3_scale: float = 50.0
     gripper_scale: float = 80.0
     du_scale: float = 1.0
-    # Action normalization (okto RobomimicDatasetCfg / normalization.py).
+    # Action normalization (see _derive_du).
     action_normalization_mode: str = "none"  # none|symmetric_percentile|minmax|zscore
     action_abs_scale: Optional[Sequence[float]] = None
     action_min: Optional[Sequence[float]] = None
@@ -70,7 +67,7 @@ class DatasetConfig:
     action_mean: Optional[Sequence[float]] = None
     action_std: Optional[Sequence[float]] = None
     action_percentile: Optional[float] = None
-    # Flow normalization (okto normalization.py).
+    # Flow normalization (see _normalize_flow and normalization.py).
     flow_normalization_mode: str = "scale"   # scale|symmetric_percentile|percentile_minmax
     flow_normalization_space: str = "raw_fullres"
     oflow_scale: Optional[float] = None
@@ -81,9 +78,8 @@ class DatasetConfig:
     oflow_percentile_min: Optional[Sequence[float]] = None
     oflow_percentile_max: Optional[Sequence[float]] = None
     eye_in_hand_mask_bottom_px: Optional[int] = None
-    # Action model selection (mirrors okto per-dataset action_model choice). Driven by
-    # ``action_mode``; default se3_quat preserves the old hardcoded behavior for
-    # robomimic/mimicgen. See vera/datasets/core/actions.py::resolve_action_model.
+    # Action model selection, driven by ``action_mode``; the default se3_quat is the
+    # robomimic/mimicgen model. See vera/datasets/core/actions.py::resolve_action_model.
     action_mode: str = "se3_quat"  # se3_quat | droid_se3 | qpos_delta | pusht_pos_cmd
     # Low-dim trajectory keys for the SE3-quat action (general over embodiment).
     action_pos_key: str = "low_dim/robot0_eef_pos"
@@ -103,20 +99,12 @@ class DatasetConfig:
     action_dim: int = 7
     views: Optional[Sequence[str]] = None
     robot_name: str = "eef_gripper"
-    # Length reported for a training dataset (okto: a large fixed number so the
-    # sampler draws fresh random windows; index % num_episodes selects the episode).
+    # Length reported for a training dataset: a large fixed number so the sampler
+    # draws fresh random windows; index % num_episodes selects the episode.
     train_len: int = 10_000_000
 
 
-# --------------------------------------------------------------------------
-# Action math now lives with the ActionModel registry in core/actions.py
-# (de-duplicated). Re-exported here for backward-compat with existing imports.
-# --------------------------------------------------------------------------
-from vera.datasets.core.actions import (  # noqa: E402
-    _matrix_to_twist,
-    _pose_to_matrix,
-    resolve_action_model,
-)
+from vera.datasets.core.actions import resolve_action_model  # noqa: E402
 
 
 class UnifiedDataset(_TorchDataset):
@@ -136,8 +124,7 @@ class UnifiedDataset(_TorchDataset):
         self._rng = np.random.default_rng(seed)
         # Packed sources resolve per-episode metadata lazily (num_frames/views).
         self._is_packed = hasattr(source, "resolve_episode")
-        # Per-embodiment action model (built once; mirrors okto's per-dataset
-        # self.action_model selection). Only needed for the action/IDM path.
+        # Per-embodiment action model (built once). Only needed for the action/IDM path.
         self.action_model = resolve_action_model(cfg) if cfg.derive_action else None
 
     def __len__(self) -> int:
@@ -146,14 +133,12 @@ class UnifiedDataset(_TorchDataset):
         return len(self._episodes)
 
     def _is_train(self) -> bool:
-        # The frame sampler is deterministic when rng is None; for action datasets the
-        # large train_len + random window is okto's training behavior. We treat any
-        # action dataset with no overfit pin as "train" for indexing purposes.
+        # Action datasets train on a large train_len with a random window per sample.
+        # Any action dataset with no overfit pin counts as "train" for indexing.
         return self.cfg.derive_action and self.cfg.overfit_idx is None
 
     # ------------------------------------------------------------------
-    # Metadata consumed by the IDM algorithm (denormalization). Mirrors
-    # okto RobomimicDataset.get_metadata() exactly.
+    # Metadata consumed by the IDM algorithm (denormalization).
     # ------------------------------------------------------------------
     def get_metadata(self) -> Dict[str, Any]:
         from vera.datasets.normalization import (
@@ -228,8 +213,8 @@ class UnifiedDataset(_TorchDataset):
     # ------------------------------------------------------------------
     # Action du derivation — the per-embodiment ActionModel computes the raw
     # du (SE3-quat / DROID-SE3 / qpos / pusht); the dataset then applies du_scale
-    # + action normalization (mirrors okto RobomimicDataset._getitem_once steps 2-3,
-    # where models return raw du and the dataset post-scales/normalizes).
+    # + action normalization (the models return raw du; the dataset scales and
+    # normalizes it).
     # ------------------------------------------------------------------
     def _derive_du(self, episode: Episode, t_src: np.ndarray) -> "Any":
         import torch
@@ -238,9 +223,8 @@ class UnifiedDataset(_TorchDataset):
         ts = np.asarray(t_src, dtype=np.int64)
         du = self.action_model.compute(self.view_loader, episode, ts, c)  # (N, action_dim)
         du = torch.as_tensor(np.asarray(du), dtype=torch.float32)
-        # du_scale pre-scale (okto applies it again in __getitem__).
+        # du_scale pre-scale, then action normalization.
         du = float(c.du_scale) * du
-        # Action normalization (okto RobomimicDataset._getitem_once step 3).
         mode = c.action_normalization_mode
         if mode == "symmetric_percentile" and c.action_abs_scale is not None:
             scale = torch.tensor(list(c.action_abs_scale), dtype=du.dtype)
@@ -299,11 +283,11 @@ class UnifiedDataset(_TorchDataset):
         return ep
 
     def _sample_window(self, episode: Episode) -> np.ndarray:
-        """okto ``_sample_uniform_window``: contiguous t in [start, start+n).
+        """Uniform window: contiguous t in [start, start+n).
 
         Valid range: start + (n-1) + linearize <= num_frames - 1, i.e.
         max_start = num_frames - linearize - 1 - (n - 1). Deterministic (start=0)
-        when overfit-pinned, random otherwise (matches okto training).
+        when overfit-pinned, random otherwise.
         """
         c = self.cfg
         n = c.n_frames
@@ -326,8 +310,6 @@ class UnifiedDataset(_TorchDataset):
 
     # ---- action / IDM path (packed) ----------------------------------
     def _getitem_action(self, idx: int) -> Dict[str, Any]:
-        import torch
-
         max_tries = 20
         last_exc: Exception | None = None
         for attempt in range(max_tries):
@@ -355,18 +337,17 @@ class UnifiedDataset(_TorchDataset):
                         )
                         out["flow"] = self._normalize_flow(flow)
                 return out
-            except Exception as e:  # okto retries on failure with a fresh index
+            except Exception as e:  # retry with a fresh random episode
                 last_exc = e
                 continue
         raise RuntimeError(
             f"{type(self).__name__} __getitem__ failed after {max_tries} attempts"
         ) from last_exc
 
-    # ---- video-model path (WAN/OMNI contract) ------------------------
-    # Reproduces flow-planner VideoFlowDataset/DroidFlowDataset.__getitem__ for the
-    # combined_4env loader: tile per-view rgb along width, black-pad views + canvas to
-    # pad_to_width BEFORE normalize, map [0,1]->[-1,1] (img_normalize([0.5]*3,[0.5]*3)),
-    # and emit the keys wan_t2v/wan_i2v.prepare_embeds read.
+    # ---- video-model path (WAN contract) -----------------------------
+    # Tile per-view rgb along width, black-pad views + canvas to pad_to_width BEFORE
+    # normalize, map [0,1]->[-1,1] (mean 0.5, std 0.5), and emit the keys
+    # wan_t2v/wan_i2v.prepare_embeds read.
     def _getitem_video(self, idx: int) -> Dict[str, Any]:
         import torch
 
@@ -375,8 +356,8 @@ class UnifiedDataset(_TorchDataset):
         episode = self._episodes[idx]
         if self._is_packed:
             episode = self.source.resolve_episode(episode)
-        # flow-planner samples from the SHORTEST view (min decord frame count) for
-        # multi-view raw-video sources (DROID), not the anchor-view CSV n_frames. The
+        # Sample from the SHORTEST view (min decord frame count) for multi-view
+        # raw-video sources (DROID), not the anchor-view CSV n_frames. The
         # view loader exposes this via effective_num_frames(); fall back to
         # episode.num_frames for sources where every view has equal length
         # (mimicgen/allegro one-clip-per-view, where the two agree).
@@ -388,7 +369,7 @@ class UnifiedDataset(_TorchDataset):
         rgb_views = self.view_loader.load_rgb(episode, frame_indices)  # list [T,3,H,Wv] in [0,1]
         # Tile views along width (+ black-pad missing view slots), then canvas-pad to
         # pad_to_width. Both pads happen in [0,1] so the padded region == 0 -> -1 after
-        # normalize (same as flow-planner's pad-before-img_normalize order).
+        # normalize.
         rgb = apply_layout(
             rgb_views,
             layout=self.cfg.layout,  # "tiled" for the video model
@@ -398,8 +379,8 @@ class UnifiedDataset(_TorchDataset):
         rgb = _pad_canvas(rgb, self.cfg.pad_to_width, pad_position=self.cfg.pad_position)
 
         # Separate-layout video cfg (RGB-only IDM-style consumer, no WAN canvas): emit
-        # the legacy [0,1] rgb + frame keys and skip the [-1,1]/bbox/prompt contract,
-        # which only applies to the tiled WAN canvas. Keeps the layout-parity test green.
+        # the [0,1] rgb + frame keys and skip the [-1,1]/bbox/prompt contract, which
+        # only applies to the tiled WAN canvas.
         if self.cfg.layout != "tiled":
             out_sep: Dict[str, Any] = {
                 "rgb": rgb,
@@ -422,8 +403,7 @@ class UnifiedDataset(_TorchDataset):
         meta = episode.meta or {}
         caption = str(meta.get("caption", ""))
         prompts = (self.cfg.id_token or "") + caption
-        # bbox: combined_4env carries no bbox metadata, so zeros (flow-planner
-        # video_base._render_bbox returns zeros when the bbox cols are commented out).
+        # bbox: the released datasets carry no bbox metadata, so zeros.
         # bbox_render is canvas-width so default_collate stacks across the batch.
         bbox_render = torch.zeros(2, H, W, dtype=videos.dtype)
         has_bbox = torch.zeros(2, dtype=torch.bool)
@@ -438,10 +418,6 @@ class UnifiedDataset(_TorchDataset):
             "prompts": prompts,
             "task_class": str(meta.get("task_class", "")),
             "video_path": str(meta.get("video_path", episode.episode_id)),
-            # legacy keys kept for the layout-parity test / IDM-style consumers.
-            "rgb": rgb,
-            "frame_indices": frame_indices,
-            "episode_id": episode.episode_id,
         }
         if self.cfg.load_flow:
             flow_views = self.view_loader.load_flow(episode, frame_indices)

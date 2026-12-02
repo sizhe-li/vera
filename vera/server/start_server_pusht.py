@@ -4,9 +4,8 @@ This is the SERVER side of the PushT client-server path. It constructs the two-s
 served to examples/pusht_dfot_stack.ipynb: a DFoT motion planner + a Jacobian inverse-dynamics
 model, with the PushT parameters (motion_plan_scale=30, action_scale=8, lam=5, plan horizon 3
 with 2 executed steps per replan).
-Both checkpoints are LOCAL files with config sidecars next to them — no wandb access at runtime,
-no WAN prefix patch (DFoT needs none). The policy is the gripperless base ``MotionPolicy``
-(single view, 2D position-delta du).
+Both checkpoints are LOCAL files with config sidecars next to them — no wandb access at runtime.
+The policy is the gripperless base ``MotionPolicy`` (single view, 2D position-delta du).
 
     python -m vera.server.start_vera_server --embodiment pusht --port 8820 --vis-port 8821
 
@@ -44,10 +43,6 @@ DEFAULT_DYNAMICS_CKPT = os.environ.get(
     str(_REPO_ROOT / "vera-ckpts" / "pusht-idm" / "model.ckpt"),
 )
 
-# adapter_factory falls back to mod.DEFAULT_DYNAMICS_RUN_ID for the idm_model handshake label
-# when no local checkpoint resolves.
-DEFAULT_DYNAMICS_RUN_ID = "j1j59qzz"
-
 # ── PushT parameters ──────────────────
 MOTION_PLAN_SCALE = float(os.environ.get("VERA_PUSHT_MOTION_PLAN_SCALE", "30.0"))
 ACTION_SCALE = float(os.environ.get("VERA_PUSHT_ACTION_SCALE", "8.0"))
@@ -59,10 +54,10 @@ SMOOTHING = float(os.environ.get("VERA_PUSHT_SMOOTHING", "0.0"))
 ACTION_CHUNK_HORIZON = int(os.environ.get("VERA_PUSHT_ACTION_CHUNK_HORIZON", "3"))
 N_ACTION_STEPS = int(os.environ.get("VERA_PUSHT_N_ACTION_STEPS", "2"))
 DEFAULT_PLANNER_STEPS = int(os.environ.get("VERA_PUSHT_PLANNER_STEPS", "100"))
-# PlannerCfg defaults to "alltracker"; the checkpoint's own documented recipe
-# (vera-ckpts/pusht-dfot/README.md) uses "megaflow" — expose it the same way
-# as every other PushT knob so the high-SR recipe is reproducible without a
-# code edit. See docs/PUSHT_REPRODUCTION.md.
+# Tracker named in PlannerCfg (default "alltracker"); the checkpoint's README
+# (vera-ckpts/pusht-dfot/README.md) sets "megaflow". The DFoT planner predicts flow itself
+# and runs no tracker, so this setting does not change PushT actions; it only reaches WAN
+# planners and the adaptive feedback tracker, which is off here.
 TRACKER_BACKEND = os.environ.get("VERA_PUSHT_TRACKER_BACKEND", "alltracker")
 
 
@@ -121,7 +116,6 @@ def build_policy(
         action_chunk_horizon=ACTION_CHUNK_HORIZON,
         n_action_steps=N_ACTION_STEPS,
         verbose=True,
+        save_artifacts=False,
     )
-    # Server hot-path: keep raw artifact dumping off unless explicitly enabled later.
-    setattr(cfg, "save_artifacts", False)
     return MotionPolicy(cfg, device=device)

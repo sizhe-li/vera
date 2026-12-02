@@ -1,15 +1,16 @@
 """Build a static HTML viewer for the PushT reproduction videos.
 
 Reads a results jsonl (rows with frame_idx, repeat, max_reward, success,
-video_path) and emits a self-contained-except-videos HTML page: one section
-per state (grouped by the documented hard/easy/undocumented bucket), one
-video tile per repeat, pass/fail colored. Videos are referenced by relative
-path (NOT base64-embedded — at ~160 videos that would make an unusable
-multi-hundred-MB single file) so serve this page from the same root the
-video paths are relative to, e.g.:
+video_path) and emits a self-contained-except-videos HTML page: one block per
+start state, with the recorded reason the state is among the paper's start
+states, and one video tile per repeat, pass/fail colored. Videos are
+referenced by relative path (NOT base64-embedded — at ~160 videos that would
+make an unusable multi-hundred-MB single file) so serve this page from the
+same root the video paths are relative to, e.g.:
 
   python examples/build_pusht_viewer.py \
-      --results examples/results/wide_aligned_repro_video.jsonl \
+      --results examples/results/wide_aligned_repro_shipped.jsonl \
+      --also examples/results/wide_aligned_repro_FINAL.jsonl \
       --root examples \
       --out examples/results/viewer.html
   cd examples && python -m http.server 8000
@@ -20,12 +21,31 @@ import html
 import json
 from pathlib import Path
 
-HARD = {17099, 19171}
-EASY = {2590, 2849, 6477, 10622, 11140, 11658, 16322, 18653, 23058, 25130}
-# everything else falls into "undocumented"
+# How each of the 16 Table 1 start states came to be included.
+PAPER_START_NOTES = {
+    **{s: "included because it had scored at least 90% in an earlier evaluation run"
+       for s in (2590, 2849, 6477, 10622, 11140, 11658, 16322, 18653, 23058, 25130)},
+    **{s: "included because it had scored below 90% in an earlier evaluation run"
+       for s in (17099, 19171)},
+    **{s: "no reason recorded" for s in (9585, 12176, 19949, 25389)},
+}
+PAPER_STARTS = (
+    "How these 16 start states were chosen is in docs/PUSHT_REPRODUCTION.md, section "
+    "\"The 16 start states\"; each block below names the recorded reason for its state. Success "
+    "here means at least 73.8% overlap with the goal within 200 steps."
+)
+SUCCESS_RULE = (
+    "An episode succeeds when its max_reward, the peak of clip(coverage / 0.82, 0, 1), "
+    "reaches 0.9, that is, when the block covers at least 73.8% of the goal. The environment "
+    "ended an episode once coverage passed 0.82, so the gym-pusht rule (coverage above 0.95) "
+    "cannot be scored from these runs. The planner's sampler was not seeded, so repeats and "
+    "reruns differ."
+)
 
 p = argparse.ArgumentParser()
 p.add_argument("--results", required=True, help="jsonl with video_path per episode")
+p.add_argument("--also", action="append", default=[],
+               help="another results jsonl of the same protocol; its success count is listed")
 p.add_argument("--root", required=True, help="dir the output HTML will be served relative to")
 p.add_argument("--out", required=True)
 p.add_argument("--title", default="PushT reproduction — episode viewer")
@@ -40,14 +60,6 @@ for r in rows:
     by_state.setdefault(r["frame_idx"], []).append(r)
 for state in by_state:
     by_state[state].sort(key=lambda r: r["repeat"])
-
-
-def bucket_of(state):
-    if state in HARD:
-        return "hard", "labeled hard (“previously sub-90%”)"
-    if state in EASY:
-        return "easy", "labeled easy (“previously ≥90%”)"
-    return "undoc", "undocumented rationale"
 
 
 def rel_video(row):
@@ -74,12 +86,11 @@ succ = sum(r["success"] for r in rows)
 sr = 100.0 * succ / n if n else 0.0
 tp = 100.0 * sum(r["max_reward"] for r in rows) / n if n else 0.0
 
-bucket_order = ["hard", "easy", "undoc"]
-bucket_label = {k: v for k, v in (bucket_of(s) for s in by_state)}
-states_by_bucket = {k: [] for k in bucket_order}
-for state in sorted(by_state):
-    b, _ = bucket_of(state)
-    states_by_bucket[b].append(state)
+n_repeats = max(len(eps) for eps in by_state.values()) if by_state else 0
+other_runs = []
+for path in args.also:
+    o_rows = [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
+    other_runs.append((Path(path).name, sum(r["success"] for r in o_rows), len(o_rows)))
 
 CSS = """
 :root {
@@ -110,16 +121,15 @@ h1 { font-size: 1.35rem; margin: 0 0 6px; font-weight: 650; letter-spacing: -0.0
 .legend span { display: inline-flex; align-items: center; gap: 6px; font-size: 0.82rem; color: var(--muted); }
 .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
 main { padding: 8px 32px 60px; max-width: 1400px; margin: 0 auto; }
-.bucket-title {
-  margin: 34px 0 4px; font-size: 1.02rem; font-weight: 650;
-}
-.bucket-sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 14px; }
+.about { margin: 22px 0 8px; max-width: 900px; color: var(--muted); font-size: 0.9rem; }
+.about p { margin: 0 0 10px; }
 .state-block { margin-bottom: 26px; }
 .state-head {
   display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px;
 }
 .state-head .sid { font-variant-numeric: tabular-nums; font-weight: 650; font-size: 0.95rem; }
 .state-head .stat { color: var(--muted); font-size: 0.82rem; font-variant-numeric: tabular-nums; }
+.state-head .why { color: var(--muted); font-size: 0.82rem; }
 .grid {
   display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
   gap: 10px;
@@ -152,10 +162,9 @@ parts = [
 ]
 parts.append("<header><h1>PushT reproduction — episode viewer</h1>")
 parts.append(
-    f'<div class="summary">n=<b>{n}</b> episodes &nbsp;·&nbsp; '
-    f'SR=<b>{sr:.1f}%</b> ({succ}/{n}) &nbsp;·&nbsp; '
-    f'mean max_reward=<b>{tp:.1f}%</b> &nbsp;·&nbsp; '
-    f"max_reward ≥ 0.9 = success</div>"
+    f'<div class="summary"><b>{n}</b> episodes ({len(by_state)} start states × {n_repeats} repeats) '
+    f'&nbsp;·&nbsp; <b>{succ}</b> of {n} succeeded (<b>{sr:.1f}%</b>) &nbsp;·&nbsp; '
+    f'mean max_reward <b>{tp:.1f}%</b></div>'
 )
 parts.append(
     '<div class="legend">'
@@ -164,47 +173,39 @@ parts.append(
     "</div></header><main>"
 )
 
-BUCKET_TITLES = {
-    "hard": ("Labeled hard states", "states pre-selected because they scored &lt;90% in an earlier reference run"),
-    "easy": ("Labeled easy states", "states pre-selected because they scored ≥90% in an earlier reference run"),
-    "undoc": ("Undocumented-rationale states", "no recorded selection criterion — turned out to be the highest-variance bucket"),
-}
+parts.append(f'<div class="about"><p>{html.escape(PAPER_STARTS)}</p><p>{html.escape(SUCCESS_RULE)}</p>')
+if other_runs:
+    listed = "; ".join(f"{html.escape(name)}: {k} of {m}" for name, k, m in other_runs)
+    parts.append(f"<p>Other runs of the same protocol: {listed}.</p>")
+parts.append("</div>")
 
-for b in bucket_order:
-    states = states_by_bucket[b]
-    if not states:
-        continue
-    title, sub = BUCKET_TITLES[b]
-    b_rows = [r for s in states for r in by_state[s]]
-    b_sr = 100.0 * sum(r["success"] for r in b_rows) / len(b_rows)
-    parts.append(f'<div class="bucket-title">{title} &nbsp;<span style="color:var(--muted);font-weight:500">'
-                  f"({len(states)} states, {len(b_rows)} eps, SR {b_sr:.1f}%)</span></div>")
-    parts.append(f'<div class="bucket-sub">{sub}</div>')
-    for state in states:
-        eps = by_state[state]
-        s = sum(r["success"] for r in eps)
-        parts.append('<div class="state-block">')
+for state in sorted(by_state):
+    eps = by_state[state]
+    s = sum(r["success"] for r in eps)
+    why = PAPER_START_NOTES.get(state, "not one of the paper's start states")
+    parts.append('<div class="state-block">')
+    parts.append(
+        f'<div class="state-head"><span class="sid">state {state}</span>'
+        f'<span class="stat">{s}/{len(eps)} success</span>'
+        f'<span class="why">{html.escape(why)}</span></div>'
+    )
+    parts.append('<div class="grid">')
+    for r in eps:
+        cls = "ok" if r["success"] else "fail"
+        vrel = rel_video(r)
+        if vrel:
+            # preload="metadata" (not "none"): decodes just the first frame so idle
+            # tiles show real content instead of a black box, without eagerly
+            # downloading all 160 videos on page load.
+            media = f'<video src="{html.escape(vrel)}" muted loop playsinline preload="metadata" onmouseover="this.play()" onmouseout="this.pause()"></video>'
+        else:
+            media = '<div class="novid">no video</div>'
         parts.append(
-            f'<div class="state-head"><span class="sid">state {state}</span>'
-            f'<span class="stat">{s}/{len(eps)} success</span></div>'
+            f'<div class="tile {cls}">{media}'
+            f'<div class="meta"><span class="rep">rep {r["repeat"]}</span>'
+            f'<span>{r["max_reward"]:.3f}</span></div></div>'
         )
-        parts.append('<div class="grid">')
-        for r in eps:
-            cls = "ok" if r["success"] else "fail"
-            vrel = rel_video(r)
-            if vrel:
-                # preload="metadata" (not "none"): decodes just the first frame so idle
-                # tiles show real content instead of a black box, without eagerly
-                # downloading all 160 videos on page load.
-                media = f'<video src="{html.escape(vrel)}" muted loop playsinline preload="metadata" onmouseover="this.play()" onmouseout="this.pause()"></video>'
-            else:
-                media = '<div class="novid">no video</div>'
-            parts.append(
-                f'<div class="tile {cls}">{media}'
-                f'<div class="meta"><span class="rep">rep {r["repeat"]}</span>'
-                f'<span>{r["max_reward"]:.3f}</span></div></div>'
-            )
-        parts.append("</div></div>")
+    parts.append("</div></div>")
 
 parts.append("</main></body></html>")
 

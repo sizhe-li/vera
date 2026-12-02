@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+
+<package>
+  <name>quasistatic_simulator</name>
+  <version>1.0.0</version>
+  <description>
+    This package contains miscellaneous models used for the quasistatic_simulator project.
+  </description>
+  <author>Tao Pang</author>
+  <maintainer>Tao Pang</maintainer>
+</package>

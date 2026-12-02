@@ -1,6 +1,6 @@
 """The control loop: drive a robot backend from the policy server.
 
-Two modes (CONTROLLER_SPEC §2), both reusing one long-lived ws connection:
+Two modes, both reusing one long-lived ws connection:
   * ``sync_hold`` — build obs -> infer (blocks) -> play H -> repeat. Robot stop-and-goes. Default
     for bring-up; deterministic and safe.
   * ``async_pipeline`` — a background thread keeps inferring the next chunk on the obs snapshot from
@@ -9,15 +9,16 @@ Two modes (CONTROLLER_SPEC §2), both reusing one long-lived ws connection:
     polymetis holds), per the chosen underrun policy.
 
 Session is a uuid per episode; a changed session_id also auto-resets the server adapter (defense in
-depth). On stop, a final reset() lets the server flush artifacts (the DreamZero kill-loses-data gap).
+depth). On stop, a final reset() lets the server flush artifacts.
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 import numpy as np
 
@@ -63,7 +64,7 @@ class VeraController:
         # Extra fields merged into every infer request (e.g. lang_guidance/hist_guidance —
         # the server applies them on change, same contract as the per-request prompt).
         self.infer_extras: Dict[str, Any] = {}
-        # Phase-dependent motion_plan_scale (operator entry-#6 reply): the jacobian's linear
+        # Phase-dependent motion_plan_scale, off by default: the jacobian's linear
         # regime saturates on large dream flows (~2.2x under-delivery at 6-10px vs 0.3-3px), so
         # the approach phase needs a higher gain than fine manipulation. (approach, fine) scales
         # keyed to the z-gate state: gripper open = approach, closed = fine; reopen (retry)
@@ -76,19 +77,24 @@ class VeraController:
         # playback frame and the next infer's obs. Sampling settle_steps extra frames at the
         # control rate keeps that catch-up motion uniformly sampled in the context.
         self._settle_steps = int(settle_steps)
-        # Cold-start warmup (operator entry-#15 "settle-capture", arm B): number of REAL camera
-        # frames to accumulate in the obs window before infer #1. 1 = true single-frame cold
-        # start (validated path). >1 lets the camera capture held frames at the control rate
-        # while the arm is stationary — real sensor noise breaks the static prior, so unlike
-        # COPIED frames (which froze the dream twice on the robot) this does not freeze.
+        # Cold-start warmup: number of REAL camera frames to accumulate in the obs window
+        # before infer #1. 1 = single-frame cold start (the default). >1 lets the camera
+        # capture held frames at the control rate while the arm is stationary — real sensor
+        # noise breaks the static prior, so unlike COPIED frames (which froze the dream on the
+        # robot) this does not freeze.
         self._warmup_frames = 1
         self._apply_config(client.get_server_metadata())
         self._check_provenance()
 
     def _apply_config(self, metadata: Dict[str, Any]) -> None:
         """(Re)build everything that depends on the server config — called on init and after a
-        hot-swap (switch). obs_builder/player/H all follow the (possibly new) embodiment + ckpt."""
-        self.config = VeraServerConfig(**metadata)
+        hot-swap (switch). obs_builder/player/H all follow the (possibly new) embodiment + ckpt.
+        Handshake keys this client does not know, sent by a newer server, are logged and ignored."""
+        known = {field.name for field in dataclasses.fields(VeraServerConfig)}
+        unknown = sorted(set(metadata) - known)
+        if unknown:
+            logger.warning("[handshake] ignoring keys this client does not know: %s", unknown)
+        self.config = VeraServerConfig(**{key: value for key, value in metadata.items() if key in known})
         self.H = int(self._action_horizon or self.config.action_horizon)
         # default to the WAN's real context length advertised by the server (1+(N-1)*stride)
         ctx_frames = int(self._context_frames or self.config.context_frames)
@@ -156,11 +162,11 @@ class VeraController:
     def _prefill_context(self) -> None:
         """Capture context_frames at the control rate while the robot holds.
 
-        DISABLED BY DEFAULT (prefill=False): 21 near-identical frames of a holding robot are
-        exactly the "repeated frames collapse the planner" failure (Bug B) — every prefilled
-        episode on 2026-06-11 froze on chunk 1 (|mean| ~1e-04). The correct cold start is ONE
-        frame (the policy pads at call time, option-b); the window then grows naturally via
-        the per-step playback capture and is full by chunk ~3.
+        DISABLED BY DEFAULT (prefill=False): 21 near-identical frames of a holding robot
+        collapse the planner into a frozen prediction (prefilled episodes on the robot froze
+        on chunk 1, |mean| ~1e-04). The cold start uses ONE frame instead (the policy pads at
+        call time); the window then grows via the per-step playback capture and is full by
+        chunk ~3.
         """
         n = self.obs_builder.context_frames
         dt = float(self.config.control_dt)
@@ -199,10 +205,10 @@ class VeraController:
         """Push the just-executed frames to the server's viewer (observe endpoint) so the
         retro-render appears immediately instead of with the next infer.
 
-        New contract (cf5ef05): send ``executed_rgb`` = exactly the frames played this chunk,
-        in playback order — the server prepends the plan-time obs, so dream[i] pairs with
-        executed[i-1] by construction (immune to cold start / settle / top-up frames). Falls
-        back to the legacy context-tail form when no played frames are available.
+        Sends ``executed_rgb`` = exactly the frames played this chunk, in playback order —
+        the server prepends the plan-time obs, so dream[i] pairs with executed[i-1] by
+        construction (immune to cold start / settle / top-up frames). Falls back to the
+        context-tail form when no played frames are available.
         Best-effort: viewer-only, never aborts the control loop."""
         if not hasattr(self.client, "observe"):
             return
@@ -228,7 +234,7 @@ class VeraController:
         if self.infer_extras:
             obs.update(self.infer_extras)
         # rails telemetry from the previous chunk (anti-windup feedback for the server's
-        # adaptive gain, operator 21a8dc1): bound chunks must not update the gain.
+        # adaptive gain): bound chunks must not update the gain.
         if getattr(self.player, "last_rails_bound", None) is not None:
             obs["rails_bound"] = bool(self.player.last_rails_bound)
             obs["executed_trans"] = float(self.player.last_executed_trans)
@@ -253,7 +259,7 @@ class VeraController:
 
         # Local dump of the REAL executed frames per chunk. The server's debug dump
         # has NO real video — its 'rgb' field is the dream's flow-source frames
-        # (motion_policy.py:2576) and 'context_rgb' is a single plan-time obs. The
+        # and 'context_rgb' is a single plan-time obs. The
         # only true camera record of an episode lives right here in played_frames,
         # so persist it for the archive renderer (real.mp4 / policy_vis current panel).
         import os as _os, datetime as _dt
@@ -276,14 +282,13 @@ class VeraController:
             rate WITHOUT appending to the planner context. Settle frames are near-static
             (the arm is decelerating onto the last setpoint, no new command is sent), so
             appending them put up to 5/9 static frames in the freshest TAIL of every
-            context window — exactly the frames the AR planner weights most — which
-            reliably collapsed the dream (static-tail freeze; Bug #1 audit 2026-06-12,
-            confirmed on the 22:09 mps=1.25 run: 2 chunks frozen right after a settle).
-            We still read state (the arm settles, and _last_euler refreshes for rot-lock),
-            but the obs window now holds ONLY executed (moving) frames."""
+            context window — exactly the frames the planner weights most — which
+            collapsed the dream (chunks froze right after a settle). We still read state
+            (the arm settles, and _last_euler refreshes for rot-lock), but the obs window
+            holds ONLY executed (moving) frames."""
             self.backend.get_state()
 
-        # Cold-start warmup (arm B): before the first infer, capture warmup_frames-1 REAL held
+        # Cold-start warmup: before the first infer, capture warmup_frames-1 REAL held
         # frames at the control rate (the arm is stationary; the camera re-shoots each frame so
         # sensor noise breaks the static prior — NOT copied pixels, which freeze the dream). The
         # first infer's build() appends the last frame, so the window enters infer #1 with
@@ -308,8 +313,6 @@ class VeraController:
                                  frame_callback=_capture_frame)
                 # settle window: pace the control loop while the arm completes its residual
                 # tracking lag, but do NOT feed these frames to the planner (see _settle_frame).
-                # Bug #1 fix (2026-06-12): appending settle frames made the context tail static
-                # and froze the dream; the window now holds only executed frames.
                 dt = float(self.config.control_dt)
                 for _ in range(self._settle_steps):
                     t0 = time.monotonic()

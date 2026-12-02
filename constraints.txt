@@ -1,0 +1,12 @@
+# Versions of the tested environment (docs/GETTING_STARTED.md). Install with
+#   pip install -e ".[idm,video,eval]" -c constraints.txt
+# MimicGen, robomimic and VGGT are pinned to git commits in pyproject.toml and the install commands.
+torch==2.7.1
+torchvision==0.22.1
+diffusers==0.35.2
+transformers==4.57.6
+huggingface-hub==0.36.2
+zarr==3.0.0a5; python_version < "3.11"
+numpy==1.26.4
+mujoco==3.5.0
+robosuite==1.4.1

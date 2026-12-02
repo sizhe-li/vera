@@ -2,8 +2,8 @@
 MimicGen environment runner for policy evaluation and replay.
 
 Uses mimicgen.utils.robomimic_utils.create_env and a gymnasium.Env-compatible
-MimicGenImageWrapper (similar to RobomimicImageWrapper). Resets to initial_state
-built from HDF5 (states[0], model_file, ep_meta) with use_stored_model=True.
+MimicGenImageWrapper. Resets to initial_state built from HDF5 (states[0], model_file,
+ep_meta) with use_stored_model=True.
 """
 
 import collections
@@ -21,12 +21,11 @@ import numpy as np
 import torch
 import tqdm
 from vera.env_runner.base_runner import BaseRunner, BaseRunnerCfg, rr
+from vera.env_runner.results import RunResults, format_run_results  # noqa: F401
 from vera.policy.base_policy import BasePolicy, PolicyObservation, PolicyOutput
-from vera.utils.logging import cyan
 from robomimic.utils import obs_utils as ObsUtils
 from robomimic.utils.file_utils import get_env_metadata_from_dataset
 import robosuite.utils.transform_utils as T
-from scipy.spatial.transform import Rotation
 
 # MimicGen env creation (optional import so runner can be used without third_party)
 try:
@@ -34,11 +33,11 @@ try:
 except ImportError:
     mimicgen_create_env = None
 
-from vera.utils.mimicgen_playback_utils import build_initial_state
+from vera.env_runner.mimicgen_playback_utils import build_initial_state
 
 
 # ---------------------------------------------------------------------------
-# MimicGenImageWrapper: gymnasium.Env wrapper for MimicGen (like RobomimicImageWrapper)
+# MimicGenImageWrapper: gymnasium.Env wrapper for MimicGen
 # ---------------------------------------------------------------------------
 RenderObsKey = str | list[str]
 
@@ -122,9 +121,9 @@ class MimicGenImageWrapper(gym.Env):
         observation_space = gym.spaces.Dict()
         for key, value in shape_meta["obs"].items():
             shape = value["shape"]
-            min_val, max_val = (0, 1) if key.endswith("image") else (-1, 1)
+            low, high = (0, 1) if key.endswith("image") else (-np.inf, np.inf)
             observation_space[key] = gym.spaces.Box(
-                low=min_val, high=max_val, shape=shape, dtype=np.float32
+                low=low, high=high, shape=shape, dtype=np.float32
             )
         self.observation_space = observation_space
 
@@ -262,6 +261,7 @@ class MimicGenImageWrapper(gym.Env):
         sim.forward()
 
     def reset(self, seed=None, options=None):
+        super().reset(seed=seed)
         if seed is not None:
             np.random.seed(seed)
         init_from_options = None
@@ -310,6 +310,7 @@ class MimicGenImageWrapper(gym.Env):
         elif hasattr(action, "ndim") and action.ndim == 2:
             action = action[0]  # single env in vector: use first row
         raw_obs, reward, done, info = self.env.step(action)
+        info["task_success"] = bool(self.env.is_success()["task"])
         obs = self.get_observation(raw_obs)
         return obs, reward, done, False, info
 
@@ -319,43 +320,6 @@ class MimicGenImageWrapper(gym.Env):
         return self.render_cache.copy()
 
 
-# Re-use pose helpers from robomimic_runner for policy observation / action_mode
-def quat_to_axis_angle(quat: np.ndarray) -> np.ndarray:
-    if quat.ndim == 1:
-        return Rotation.from_quat(quat).as_rotvec()
-    return Rotation.from_quat(quat).as_rotvec()
-
-
-def axis_angle_to_quat(axis_angle: np.ndarray) -> np.ndarray:
-    if axis_angle.ndim == 1:
-        return Rotation.from_rotvec(axis_angle).as_quat()
-    return Rotation.from_rotvec(axis_angle).as_quat()
-
-
-def apply_vel_to_pose(
-    pose_pos: np.ndarray,
-    pose_rot: np.ndarray,
-    vel_lin: np.ndarray,
-    vel_ang: np.ndarray,
-    dt: float,
-    rot_format: Literal["quat", "axis_angle"] = "quat",
-) -> tuple:
-    next_pos = pose_pos + vel_lin * dt
-    if rot_format == "axis_angle":
-        pose_rot_quat = axis_angle_to_quat(pose_rot)
-    else:
-        pose_rot_quat = pose_rot
-    vel_ang_quat = axis_angle_to_quat(vel_ang * dt)
-    r_current = Rotation.from_quat(pose_rot_quat)
-    r_vel = Rotation.from_quat(vel_ang_quat)
-    next_rot_quat = (r_vel * r_current).as_quat()
-    if rot_format == "axis_angle":
-        next_rot = quat_to_axis_angle(next_rot_quat)
-    else:
-        next_rot = next_rot_quat
-    return next_pos, next_rot
-
-
 @dataclass
 class MimicgenRunnerCfg(BaseRunnerCfg):
     env_name: Literal["mimicgen"]
@@ -363,7 +327,6 @@ class MimicgenRunnerCfg(BaseRunnerCfg):
     dataset_path: str = ""
     max_episode_steps: int = 400
     success_reward_threshold: Optional[float] = 0.9
-    relaxed_stack_three_success: bool = True
     post_success_steps: int = 10
     num_envs: int = 1  # number of vectorized envs (batch dim in obs/action)
     num_demos_to_run: int = 3  # number of demos to evaluate per run() call
@@ -400,7 +363,7 @@ class MimicgenRunnerCfg(BaseRunnerCfg):
     # Feed settle observations into the policy warmup queue so the planner sees
     # the settled context before the first counted action.
     settle_reset_feed_policy_context: bool = True
-    log_step_debug: bool = True
+    log_step_debug: bool = False
 
 
 def _normalize_obs_for_policy(obs: dict, image_keys: list) -> dict:
@@ -428,23 +391,6 @@ class MimicgenRunner(BaseRunner):
         if device is None:
             device = torch.device("cuda:0")
         super().__init__(cfg, device)
-
-    def _step_debug_enabled(self) -> bool:
-        return bool(getattr(self.cfg, "log_step_debug", True))
-
-    def _step_debug_write(self, message: str) -> None:
-        if self._step_debug_enabled():
-            tqdm.tqdm.write(message)
-
-    @staticmethod
-    def _sanitize_run_tag(tag: str) -> str:
-        safe = []
-        for ch in tag.strip():
-            if ch.isalnum() or ch in ("-", "_", "."):
-                safe.append(ch)
-            else:
-                safe.append("_")
-        return "".join(safe).strip("._-") or "run"
 
     def _infer_obs_and_camera_from_dataset(self, dataset_path: str) -> tuple:
         """Infer obs keys, modality mapping, camera names, image size, and shape_meta from HDF5."""
@@ -844,7 +790,7 @@ class MimicgenRunner(BaseRunner):
 
     @staticmethod
     def _frame_to_batched_hwc(frame: np.ndarray) -> np.ndarray:
-        """Convert a single frame to (1, H, W, C) for compatibility with RobomimicRunner video format.
+        """Convert a single frame to (1, H, W, C), the video frame layout of the runners.
 
         Always copies: recorded frames previously aliased live policy/env buffers, so a
         later in-place write (e.g. the desired-flow visualization rendered during the next
@@ -1137,55 +1083,23 @@ class MimicgenRunner(BaseRunner):
                 return wrapped._raw_robosuite_env()
         return None
 
-    def _stack_three_relaxed_success(self) -> tuple[bool, dict[str, Any]]:
-        if not bool(getattr(self.cfg, "relaxed_stack_three_success", True)):
-            return False, {}
-        raw_env = self._raw_robosuite_env_for_success_checks()
-        required = (
-            "cubeA",
-            "cubeC",
-            "_check_cubeA_stacked",
-            "_check_cubeC_lifted",
-            "check_contact",
-        )
-        if raw_env is None or not all(hasattr(raw_env, attr) for attr in required):
-            return False, {}
-        try:
-            cubeA_stacked = bool(raw_env._check_cubeA_stacked())
-            cubeC_lifted = bool(raw_env._check_cubeC_lifted())
-            cubeC_touching_cubeA = bool(raw_env.check_contact(raw_env.cubeC, raw_env.cubeA))
-            grasping_cubeC = False
-            if hasattr(raw_env, "_check_grasp") and getattr(raw_env, "robots", None):
-                grasping_cubeC = bool(
-                    raw_env._check_grasp(
-                        gripper=raw_env.robots[0].gripper,
-                        object_geoms=raw_env.cubeC,
-                    )
-                )
-            relaxed_success = cubeA_stacked and cubeC_lifted and cubeC_touching_cubeA
-            return relaxed_success, {
-                "cubeA_stacked": cubeA_stacked,
-                "cubeC_lifted": cubeC_lifted,
-                "cubeC_touching_cubeA": cubeC_touching_cubeA,
-                "grasping_cubeC": grasping_cubeC,
-            }
-        except Exception:
-            return False, {}
-
     def run(
         self,
         policy: BasePolicy,
         options: Optional[dict] = None,
         run_tag: Optional[str] = None,
+        sampler_seed: Optional[int] = None,
     ) -> dict:
         """
-        Run policy on one or more MimicGen demos. Each demo: reset_to(initial_state), then step with policy.
+        Run policy on one or more MimicGen demos. Each demo: reset the policy, reset_to(initial_state),
+        then step with policy. sampler_seed is passed to every policy.reset; RemotePolicy sends it
+        to the server, which seeds its sampler with it.
 
         options:
             - init_state: single state (array or dict) to run one episode from (like robomimic)
             - demo_indices: list of int (e.g. [0,1,2]) to run those demo indices
             - demo_keys: list of str (e.g. ["demo_0","demo_1"]) to run those keys
-            - If None: run first num_demos_to_run demos.
+            - If None: run the first num_demos_to_run demos in numeric order.
         """
         self._sync_runtime_episode_horizon(
             extra_steps=int(self.cfg.settle_reset_steps)
@@ -1197,7 +1111,8 @@ class MimicgenRunner(BaseRunner):
 
         with h5py.File(self.dataset_path, "r") as h5file:
             demo_keys = sorted(
-                [k for k in h5file["data"].keys() if k.startswith("demo_")]
+                (k for k in h5file["data"].keys() if k.startswith("demo_")),
+                key=lambda k: int(k.split("_", 1)[1]),
             )
             if not demo_keys:
                 demo_keys = sorted(h5file["data"].keys())
@@ -1226,12 +1141,14 @@ class MimicgenRunner(BaseRunner):
             }
 
         n_demos = len(run_keys)
+        if run_keys != ["_custom_"]:
+            print(f"[MimicgenRunner] Demos: {', '.join(run_keys)}")
         episode_rewards = np.zeros(n_demos, dtype=np.float32)
         max_rewards = np.full(n_demos, -np.inf, dtype=np.float32)
         env_successes = np.zeros(n_demos, dtype=bool)
-        relaxed_successes = np.zeros(n_demos, dtype=bool)
         all_videos = []  # list of dicts per demo: {"obs": [...], "policy": [...], ...}
         all_trajs = []
+        task_success_traces = []  # per demo: the env's _check_success() after each policy step
 
         preserve_policy_warm_start_state = bool(
             options is not None
@@ -1242,12 +1159,6 @@ class MimicgenRunner(BaseRunner):
                 or options.get("preserve_adaptive_controller", False)
             )
         )
-        warm_start_state = (
-            policy.get_warm_start_state() if preserve_policy_warm_start_state else None
-        )
-        policy.reset()
-        if warm_start_state is not None:
-            policy.set_warm_start_state(warm_start_state)
 
         custom_state_template: Optional[dict[str, Any]] = None
         if (
@@ -1269,6 +1180,15 @@ class MimicgenRunner(BaseRunner):
             else run_keys
         )
         for demo_idx, demo_key in enumerate(demo_iterator):
+            warm_start_state = (
+                policy.get_warm_start_state() if preserve_policy_warm_start_state else None
+            )
+            if sampler_seed is None:
+                policy.reset()
+            else:
+                policy.reset(sampler_seed=sampler_seed)
+            if warm_start_state is not None:
+                policy.set_warm_start_state(warm_start_state)
             if (
                 demo_key == "_custom_"
                 and options is not None
@@ -1371,7 +1291,7 @@ class MimicgenRunner(BaseRunner):
             ep_max_rew = -np.inf
             done = bool(settle_done)
             env_success_latched = False
-            relaxed_success_latched = False
+            task_success = []
             videos_demo = {"obs": [], "policy": [], "policy_story": []}
             for k in self.image_keys:
                 videos_demo[k] = []
@@ -1508,7 +1428,7 @@ class MimicgenRunner(BaseRunner):
                 action = np.asarray(action, dtype=np.float32)
                 action *= self.cfg.action_scale
 
-                # Debug print for action info (align with RobomimicRunner); use tqdm.write so bar is not overwritten
+                # Debug print for action info; use tqdm.write so bar is not overwritten
                 action_flat = action.reshape(-1, action.shape[-1])
                 self._step_debug_write(
                     f"[Step {step_cnt:3d}] Action - "
@@ -1611,6 +1531,9 @@ class MimicgenRunner(BaseRunner):
                     done = bool(np.any(terminated) or np.any(truncated))
                     if done:
                         break
+                # the vector env resets a finished env at once; its last step is in final_info
+                success = info["final_info"][0]["task_success"] if done else info["task_success"][0]
+                task_success.append(bool(success))
                 obs = _normalize_obs_for_policy(obs, self.image_keys)
                 feedback_rgb = self._policy_rgb_from_obs(obs)
                 if feedback_rgb.ndim == 3:
@@ -1655,18 +1578,7 @@ class MimicgenRunner(BaseRunner):
                 env_success_reached = success_threshold is not None and reward >= float(
                     success_threshold
                 )
-                relaxed_success_reached, relaxed_success_debug = (
-                    self._stack_three_relaxed_success()
-                )
                 env_success_latched = bool(env_success_latched or env_success_reached)
-                relaxed_success_latched = bool(
-                    relaxed_success_latched
-                    or env_success_latched
-                    or relaxed_success_reached
-                )
-                success_terminated = bool(
-                    env_success_reached or relaxed_success_reached
-                )
                 exec_subtitle = None
                 if active_story_exec_horizon > 0:
                     exec_subtitle = (
@@ -1694,14 +1606,9 @@ class MimicgenRunner(BaseRunner):
                     ),
                     policy_out=policy_out,
                 )
-                if success_terminated and not done:
-                    success_reason = (
-                        "env reward"
-                        if env_success_reached
-                        else "relaxed stack-three criterion"
-                    )
+                if env_success_reached and not done:
                     self._step_debug_write(
-                        f"[MimicgenRunner] Success reached via {success_reason}; recording "
+                        f"[MimicgenRunner] Success reached via env reward; recording "
                         f"{int(self.cfg.post_success_steps)} post-success steps: "
                         f"reward={reward:.4f}"
                     )
@@ -1721,27 +1628,11 @@ class MimicgenRunner(BaseRunner):
                     ep_rew += tail_reward_sum
                     ep_max_rew = max(ep_max_rew, tail_max_reward)
                     env_success_latched = bool(env_success_latched or tail_env_success)
-                    relaxed_success_latched = bool(
-                        relaxed_success_latched or env_success_latched
-                    )
                     done = True or tail_done
-                elif success_terminated:
-                    success_reason = (
-                        "env reward"
-                        if env_success_reached
-                        else "relaxed stack-three criterion"
-                    )
-                    relaxed_suffix = ""
-                    if relaxed_success_debug:
-                        relaxed_suffix = (
-                            f" cubeA_stacked={relaxed_success_debug.get('cubeA_stacked')}"
-                            f" cubeC_lifted={relaxed_success_debug.get('cubeC_lifted')}"
-                            f" cubeC_touching={relaxed_success_debug.get('cubeC_touching_cubeA')}"
-                            f" grasping_cubeC={relaxed_success_debug.get('grasping_cubeC')}"
-                        )
+                elif env_success_reached:
                     self._step_debug_write(
-                        f"[MimicgenRunner] Success reached via {success_reason} on terminal env step: "
-                        f"reward={reward:.4f}{relaxed_suffix}"
+                        f"[MimicgenRunner] Success reached via env reward on terminal env step: "
+                        f"reward={reward:.4f}"
                     )
                 if active_story_shape is not None:
                     active_story_exec_step += 1
@@ -1772,9 +1663,9 @@ class MimicgenRunner(BaseRunner):
             episode_rewards[demo_idx] = ep_rew
             max_rewards[demo_idx] = ep_max_rew
             env_successes[demo_idx] = env_success_latched
-            relaxed_successes[demo_idx] = relaxed_success_latched
             all_videos.append(videos_demo)
             all_trajs.append(traj)
+            task_success_traces.append(task_success)
 
         print("\n[MimicgenRunner] Rollout complete.")
         print(f"  Demo returns: {episode_rewards}  (mean={episode_rewards.mean():.3f})")
@@ -1795,7 +1686,6 @@ class MimicgenRunner(BaseRunner):
                 "max_reward_per_demo": self._to_jsonable(max_rewards),
                 "max_reward_mean": float(np.mean(max_rewards)),
                 "env_success_per_demo": self._to_jsonable(env_successes),
-                "relaxed_success_per_demo": self._to_jsonable(relaxed_successes),
                 "demo_keys": run_keys,
             }
             if run_tag:
@@ -1853,14 +1743,8 @@ class MimicgenRunner(BaseRunner):
             "max_rewards": max_rewards,
             "max_reward_mean": float(np.mean(max_rewards)),
             "env_successes": env_successes,
-            "relaxed_successes": relaxed_successes,
+            "task_success_traces": task_success_traces,
             "save_dir": str(save_dir) if save_dir is not None else None,
             "demo_keys": run_keys,
         }
 
-
-def format_run_results(results: dict):
-    """Format MimicgenRunner results for display (metrics + stacked videos). Compatible with RunResults.from_raw."""
-    from vera.env_runner.robomimic_runner import format_run_results as _format
-
-    return _format(results)

@@ -1,0 +1,67 @@
+# Evaluation env for clockwise quarter turns of the cube. Only the env section:
+# its values are those of the env used to generate the Allegro-Sim data, with
+# the turn direction fixed instead of drawn per episode.
+
+env:
+  env_scenario_path: ${path_join:${path:"neural_jacobian_scenarios"},allegro_hand_and_box_3cam.scenario.yaml}
+
+  # One step plays n_action_steps hand joint targets, time_step_per_action
+  # seconds apart (1 s of simulation), and returns the last n_obs_steps
+  # observations.
+  time_step_per_action: 0.1
+  n_action_steps: 10
+  n_obs_steps: 10
+  observation_update_period: 0.1
+
+  # Discrete cube states, in order:
+  # [
+  #   (1, 2), (1, 3), (1, 4), (1, 5), (2, 1), (2, 3), (2, 5), (2, 6), (3, 1),
+  #   (3, 2), (3, 4), (3, 6), (4, 1), (4, 3), (4, 5), (4, 6), (5, 1), (5, 2),
+  #   (5, 4), (5, 6), (6, 2), (6, 3), (6, 4), (6, 5)
+  # ]
+
+  # Start: a face-aligned state between the bounds (inclusive) turned by an
+  # extra world yaw, at a uniform xy; hand joints uniform between the bounds.
+  q_u_init_xy_lb: ${hya.np.array:[0.055, -0.01]}
+  q_u_init_xy_ub: ${hya.np.array:[0.075, 0.01]}
+  q_u_init_discrete_state_lb: ${eval:"(1,2)"}
+  q_u_init_discrete_state_ub: ${eval:"(6,4)"}
+  q_u_init_additional_yaw_lb: -0.1
+  q_u_init_additional_yaw_ub: 0.1
+  q_a_init_lb: ${hya.np.array:[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}
+  q_a_init_ub: ${hya.np.array:[0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]}
+
+  # Goal: the start's nearest face-aligned state turned by two 45-degree steps
+  # about world z (minus is clockwise as seen by the top camera_0), then by an
+  # extra world yaw, at a fixed xy.
+  q_u_goal_discrete_state_mode: relative_minus_ninety_yaw_from_start
+  q_u_goal_xy_lb: ${hya.np.array:[0.065, 0.0]}
+  q_u_goal_xy_ub: ${hya.np.array:[0.065, 0.0]}
+  q_u_goal_additional_yaw_lb: -0.1
+  q_u_goal_additional_yaw_ub: 0.1
+  q_u_goal_additional_angle_lb: 0
+  q_u_goal_additional_angle_ub: 0
+  # Not used by the relative goal modes.
+  q_u_goal_discrete_state_lb: ${eval:"(1,2)"}
+  q_u_goal_discrete_state_ub: ${eval:"(6,4)"}
+
+  # The episode ends when the cube leaves these xyz bounds.
+  q_u_xyz_lb: ${hya.np.array:[ -0.1, -0.2, -0.1]}
+  q_u_xyz_ub: ${hya.np.array:[  0.3,  0.2,  0.3]}
+
+  # Hand joint limits, in radians.
+  q_a_lb: ${hya.np.array:[-0.5235987755982988, 0.0, 0.0, 0.0, -0.5235987755982988, 0.0, 0.0, 0.0, -0.5235987755982988, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]}
+  q_a_ub: ${hya.np.array:[0.5235987755982988, 1.5707963267948966, 1.5707963267948966, 1.5707963267948966, 0.5235987755982988, 1.5707963267948966, 1.5707963267948966, 1.5707963267948966, 0.5235987755982988, 1.5707963267948966, 1.5707963267948966, 1.5707963267948966, 1.5707963267948966, 3.141592653589793, 1.5707963267948966, 1.5707963267948966]}
+
+  # Success ends the episode: after a step, 0.5 x the rotation angle to the
+  # goal (rad) + 0.5 x the position error (m) is below goal_threshold. 0.06 is
+  # 6.9 degrees for a pure rotation.
+  goal_threshold: 0.06
+  time_limit: 600
+
+  v_limit: 4.0
+  resample_action: false
+  pad_action_with_curr_u: false
+
+  visualize: false
+  add_logger: false

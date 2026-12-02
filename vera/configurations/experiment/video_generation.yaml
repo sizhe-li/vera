@@ -1,7 +1,7 @@
-# Video-generation (WAN / OMNI) training experiment.
-# Consumed by vera.experiments.video_generation.VideoGenerationExperiment.
-# Mirrors flow-planner configurations/experiment/exp_video.yaml (bf16, bs=1, grad-accum,
-# step-based checkpointing) but inherits vera's base_pytorch_exp scaffolding.
+# Video-generation (WAN) training experiment.
+# Consumed by vera.training.experiments.video_generation.VideoGenerationExperiment.
+# bf16, batch size 1, gradient accumulation and step-based checkpointing, on top of
+# base_pytorch_exp.
 
 defaults:
   - base_pytorch_exp
@@ -19,7 +19,7 @@ ema:
   validate_original_weights: False
 
 training:
-  lr: 6.0e-06          # OMNI finetune lr (matches exported algo_config.yaml).
+  lr: 6.0e-06          # omni-wan finetune lr (as in its exported algo_config.yaml).
   precision: bf16-mixed
   compile: False
   batch_size: 1
@@ -35,7 +35,7 @@ training:
     persistent_workers: True
   optim:
     accumulate_grad_batches: 4
-    gradient_clip_val: 0   # 0 disables; flow-planner used null (no clip).
+    gradient_clip_val: 0   # 0 disables clipping.
   checkpointing:
     every_n_train_steps: 2000
     every_n_epochs: null

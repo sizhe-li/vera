@@ -1,4 +1,4 @@
-"""Video-model dataset — width-tiled multiview output (replaces flow-planner droid_flow/mixture).
+"""Video-model dataset — width-tiled multiview output.
 
 Thin wrapper: forces ``layout="tiled"`` so ``rgb`` is ``[T, C, H, W*V]`` (the WAN canvas).
 """

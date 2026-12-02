@@ -1,10 +1,10 @@
 """Thin websocket transport that serves a BasePolicy.
 
-A near-1:1 port of DreamZero's eval_utils/policy_server.py (roboarena transport) — same
-metadata-on-connect handshake, same endpoint-multiplexed infer/reset, same string-response
-error sentinel — PLUS the gaps that audit flagged: a SIGTERM/SIGINT/atexit flush so killing
-mid-episode doesn't lose data. State stays in the policy; this layer is stateless.
-See SERVER_PROTOCOL_SPEC.md §2/§4/§8.
+Adapted from DreamZero's eval_utils/policy_server.py (roboarena transport): the same
+metadata-on-connect handshake, endpoint-multiplexed infer/reset and string-response error
+sentinel. It adds a SIGTERM/SIGINT/atexit flush so killing the server mid-episode does not
+lose data, and configure (live tuning), observe and reload (model hot-swap) endpoints. State
+stays in the policy; this layer is stateless.
 """
 from __future__ import annotations
 
@@ -45,12 +45,10 @@ class WebsocketPolicyServer:
         # Last-applied configure kwargs, accumulated across configure calls. Replayed
         # onto the new policy after a reload so a planner/IDM hot-swap does NOT silently
         # revert operator tuning (guidance, gripper gate, debug-dump re-enable, ...).
-        # The legacy DreamZero policy_server kept this; the new transport had dropped it,
-        # which is why dumps came up disabled + tuning was lost on every reload (H1).
         self._applied_config: dict = {}
         self._install_flush_handlers()
 
-    # --- lifecycle: flush on kill (DreamZero's missing piece) -----------------
+    # --- lifecycle: flush on kill -----------------------------------------------
     def _flush(self, *_a):
         flush = getattr(self._policy, "flush", None)
         if callable(flush):
@@ -91,6 +89,28 @@ class WebsocketPolicyServer:
         if cfg is not None and cfg is not self._config:
             cfg.action_horizon = n
         logger.info("action_horizon -> %d (follows n_action_steps)", n)
+
+    def _sync_reported_settings(self, applied) -> None:
+        # configure can change what the handshake reports; later connections must see it
+        if not isinstance(applied, dict):
+            return
+        if applied.get("n_action_steps") is not None:
+            self._config.n_action_steps = int(applied["n_action_steps"])
+        if applied.get("sample_steps"):
+            self._config.sample_steps = int(applied["sample_steps"])
+        tracker = applied.get("tracker")
+        if isinstance(tracker, dict) and "tracker_built" in tracker:
+            self._config.tracker_built = tracker["tracker_built"]
+        for key, kind in (("action_chunk_horizon", int), ("context_frames", int), ("motion_plan_scale", float)):
+            if applied.get(key) is not None:
+                setattr(self._config, key, kind(applied[key]))
+        if "control_view_keys" in applied:
+            views = applied["control_view_keys"]
+            self._config.control_view_keys = None if views is None else list(views)
+        # configure reports 0.0 for planners without guidance; those keep None
+        for key in ("lang_guidance", "hist_guidance"):
+            if applied.get(key) is not None and getattr(self._config, key) is not None:
+                setattr(self._config, key, float(applied[key]))
 
     # --- serve ----------------------------------------------------------------
     def serve_forever(self) -> None:
@@ -147,6 +167,7 @@ class WebsocketPolicyServer:
                         self._applied_config.update(msg)
                         if "n_action_steps" in msg:
                             self._sync_action_horizon(applied, msg.get("n_action_steps"))
+                        self._sync_reported_settings(applied)
                         await websocket.send(packer.pack({"applied": applied}))
                     except Exception as e:  # noqa: BLE001
                         await websocket.send(f"configure failed: {e!r}")
@@ -163,7 +184,7 @@ class WebsocketPolicyServer:
                         self._policy = new_policy
                         self._config = new_config
                         # Replay operator configure state onto the rebuilt policy so the
-                        # hot-swap doesn't revert tuning / silently disable dumps (H1).
+                        # hot-swap doesn't revert tuning / silently disable dumps.
                         # Key-by-key so a single key the new policy rejects (e.g. gripper
                         # params after a mimicgen->droid embodiment change) doesn't drop
                         # ALL the other (compatible) tuning — configure is not transactional,
@@ -177,6 +198,7 @@ class WebsocketPolicyServer:
                                     replayed.append(k)
                                     if k == "n_action_steps":
                                         self._sync_action_horizon(res, v)
+                                    self._sync_reported_settings(res)
                                 except Exception as exc:  # noqa: BLE001
                                     skipped.append((k, repr(exc)))
                             logger.info("reload: replayed configure keys %s", replayed)

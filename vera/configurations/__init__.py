@@ -1,5 +1,4 @@
-"""vera.configurations — merged hydra config trees.
+"""vera.configurations — the Hydra config tree for training and serving.
 
-Merged in Phase 4 from project/okto/configurations + flow-planner/configurations,
-with de-duplication and `/data/...` path parameterization for public release.
+Data paths are written relative to ``${oc.env:VERA_DATA_PREFIX}``.
 """

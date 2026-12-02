@@ -1,4 +1,1 @@
-"""vera.env_runner — sim/real environment runners (Allegro, DROID, MimicGen, PushT, IIWA).
-
-Ported in Phase 2 from project/okto/env_runner.
-"""
+"""vera.env_runner — simulation runners (Allegro, MimicGen, PushT) and their environment wrappers."""

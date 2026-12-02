@@ -3,7 +3,6 @@
 Reads the server's VeraServerConfig on connect (stored as ``server_metadata``), then talks
 ``infer``/``reset`` over one long-lived connection. A *string* response is the error sentinel
 (raise). Long ping interval/timeout because WAN forward passes are slow.
-See SERVER_PROTOCOL_SPEC.md §2/§4.
 """
 from __future__ import annotations
 
@@ -84,7 +83,7 @@ class WebsocketClientPolicy(BasePolicy):
     def reload(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Hot-swap the server's model (embodiment / WAN / IDM ckpt) at runtime. ``params`` may set
         ``embodiment``, ``algo_config`` (WAN), ``dynamics_run_id`` (IDM), ``sample_steps``,
-        ``action_horizon``. Returns + caches the server's NEW config (handshake metadata)."""
+        ``action_horizon``. Returns + caches the server's new config (handshake metadata)."""
         msg = {**params, "endpoint": "reload"}
         self._ws.send(self._packer.pack(msg))
         resp = self._ws.recv()
